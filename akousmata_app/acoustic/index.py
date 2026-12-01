@@ -17,6 +17,7 @@ class Index:
         self.path = Path(root) / 'acoustic.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
+            db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
             CREATE TABLE IF NOT EXISTS vectors(key TEXT PRIMARY KEY, space TEXT NOT NULL, source TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS vector_space ON vectors(space);
@@ -30,6 +31,7 @@ class Index:
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=5000')
         try:
             with db:
                 yield db
@@ -82,33 +84,64 @@ class Index:
             row=db.execute('SELECT payload FROM queries WHERE key=?',(key,)).fetchone()
             return json.loads(row[0]) if row else None
 
-    def search(self, query, eligible, *, scope='all', limit=10, exclude_source=None, include_generated=False):
-        parsed = embedding(query)
-        if parsed is None:
-            raise ValueError('Invalid query embedding')
-        self.prune(eligible)
-        def candidates():
-            with self.connect() as db:
-                yield from db.execute('SELECT v.*, b.asset FROM vectors v JOIN bindings b ON b.vector=v.key WHERE space=?', (parsed[0],))
-        groups={}
-        for row in candidates():
-            asset=eligible.get(row['asset'])
-            if not asset or row['source'] != asset['sha256'] or row['source']==exclude_source:
+    def search(self, query, eligible, *, scope='all', limit=10, exclude_source=None, include_generated=False, prune=True):
+        return self.search_many(
+            [query],
+            eligible,
+            scope=scope,
+            limit=limit,
+            exclude_source=exclude_source,
+            include_generated=include_generated,
+            prune=prune,
+        )
+
+    def search_many(self, queries, eligible, *, scope='all', limit=10, exclude_source=None, include_generated=False, prune=True):
+        parsed_queries = []
+        for query in queries:
+            parsed = embedding(query)
+            if parsed is None:
+                raise ValueError('Invalid query embedding')
+            parsed_queries.append(parsed)
+        if not parsed_queries:
+            return []
+        space = parsed_queries[0][0]
+        if any(p[0] != space for p in parsed_queries):
+            raise ValueError('Embedding space mismatch across query segments')
+        if prune:
+            self.prune(eligible)
+        with self.connect() as db:
+            rows = db.execute('SELECT v.*, b.asset FROM vectors v JOIN bindings b ON b.vector=v.key WHERE space=?', (space,)).fetchall()
+        groups = {}
+        for row in rows:
+            asset = eligible.get(row['asset'])
+            if not asset or row['source'] != asset['sha256'] or row['source'] == exclude_source:
                 continue
             if scope != 'all' and asset['kind'] != scope:
                 continue
             if asset.get('generated') and not include_generated:
                 continue
-            payload=json.loads(row['payload']);score=_embedding_cosine(parsed,embedding(payload['embedding']))
-            if score is None:continue
-            entry={k:v for k,v in asset.items() if k not in {'path','sha256'}}
-            entry.update(score=round(score,6),basis='CLAP cosine; uncalibrated resemblance, not source identity',
-                         segment=payload['receipt'],space=payload['embedding']['space'],
-                         deployment_id=payload['deployment_id'],source_sha256=row['source'])
-            # One best segment per source, regardless of duplicate records/uploads.
-            previous=groups.get(row['source'])
-            if previous is None or score>previous['score']:groups[row['source']]=entry
-        return sorted(groups.values(),key=lambda x:(-x['score'],x['id']))[:limit]
+            payload = json.loads(row['payload'])
+            target = embedding(payload['embedding'])
+            best_score = None
+            for parsed in parsed_queries:
+                score = _embedding_cosine(parsed, target)
+                if score is not None and (best_score is None or score > best_score):
+                    best_score = score
+            if best_score is None:
+                continue
+            previous = groups.get(row['source'])
+            if previous is None or best_score > previous['score']:
+                entry = {k: v for k, v in asset.items() if k not in {'path', 'sha256'}}
+                entry.update(
+                    score=round(best_score, 6),
+                    basis='CLAP cosine; uncalibrated resemblance, not source identity',
+                    segment=payload['receipt'],
+                    space=payload['embedding']['space'],
+                    deployment_id=payload['deployment_id'],
+                    source_sha256=row['source'],
+                )
+                groups[row['source']] = entry
+        return sorted(groups.values(), key=lambda x: (-x['score'], x['id']))[:limit]
 
     def save_job(self, value):
         with self.connect() as db:

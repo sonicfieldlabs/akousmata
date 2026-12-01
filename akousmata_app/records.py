@@ -108,7 +108,9 @@ def _revision_index(store) -> dict[str, Any]:
     parent: dict[str, str] = {}
     children: dict[str, list[str]] = {}
     try:
-        rows = store.conn.execute("SELECT akousma_id, revision_of FROM akousmata").fetchall()
+        rows = store.conn.execute(
+            "SELECT akousma_id, revision_of FROM akousmata WHERE revision_of IS NOT NULL"
+        ).fetchall()
         pairs = [(row["akousma_id"], row["revision_of"]) for row in rows]
     except sqlite3.OperationalError:  # py-akousma < 0.7 compatibility while a store migrates
         rows = store.conn.execute("SELECT akousma_id, record FROM akousmata").fetchall()
@@ -227,17 +229,31 @@ def list_records(
         if listener_type is not None and listener_type not in _akousma().AUDITUM_LISTENER_TYPES:
             raise ValueError("Unknown listener type")
         return [record for record in find(store, facets, locals(), limit) if record.get("record_kind") != "representation_record"]
-    found = store.query(
-        originating_app=app,
-        origin=origin,
-        source_type=source_type,
-        tag=tag,
-        text=text,
-        since=since,
-        until=until,
-        limit=limit,
-        **kwargs,
-    )
+    try:
+        found = store.query(
+            originating_app=app,
+            origin=origin,
+            source_type=source_type,
+            tag=tag,
+            text=text,
+            since=since,
+            until=until,
+            exclude_record_kind="representation_record",
+            limit=limit,
+            **kwargs,
+        )
+    except TypeError:
+        found = store.query(
+            originating_app=app,
+            origin=origin,
+            source_type=source_type,
+            tag=tag,
+            text=text,
+            since=since,
+            until=until,
+            limit=limit,
+            **kwargs,
+        )
     return [record for record in found if record.get("record_kind") != "representation_record"]
 
 
@@ -572,7 +588,13 @@ def _ref_summary(store, akousma_id: str | None) -> str:
     return summary_line(record) if record else "(missing record)"
 
 
-def resolve_audio_path(store, record: dict[str, Any]) -> Path | None:
+def resolve_audio_path(
+    store,
+    record: dict[str, Any],
+    *,
+    store_only: bool = False,
+    verify: bool = True,
+) -> Path | None:
     if 'oida.spectral' in record.get('extensions', {}):
         from akousmata_app.derivatives import authorized_bundle
         try:
@@ -581,8 +603,26 @@ def resolve_audio_path(store, record: dict[str, Any]) -> Path | None:
             return None
     uri = str((record.get("audio") or {}).get("uri") or "")
     if uri.startswith("akousmata://"):
-        path = store.resolve_uri(uri, content_hash=(record.get("audio") or {}).get("content_hash"))
-        return path if path is not None and path.exists() else None
+        if store is None:
+            return None
+        content_hash = (record.get("audio") or {}).get("content_hash")
+        try:
+            path = store.resolve_uri(uri, content_hash=content_hash, verify=verify)
+        except TypeError:
+            path = store.resolve_uri(uri, content_hash=content_hash)
+        if path is None or not path.exists():
+            return None
+        if store_only:
+            try:
+                resolved = path.resolve()
+                objects_root = store.objects_dir.resolve()
+                if not resolved.is_relative_to(objects_root):
+                    return None
+            except (OSError, ValueError):
+                return None
+        return path
+    if store_only:
+        return None
     if uri.startswith("file://"):
         path = Path(uri[7:])
         return path if path.exists() else None

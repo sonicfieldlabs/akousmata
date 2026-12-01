@@ -647,8 +647,10 @@ def forget(akousma_id: str, body: ForgetBody) -> dict[str, Any]:
         )
         if receipt is None:
             raise HTTPException(status_code=404, detail=f"akousma not found: {akousma_id}")
-        from akousmata_app.derivatives import reconcile_derivatives
-        reconcile_derivatives(store)
+        from akousmata_app.spectral_store import SpectralStore
+        if not isinstance(store, SpectralStore):
+            from akousmata_app.derivatives import reconcile_derivatives
+            reconcile_derivatives(store)
         wiki.log_append(
             "forget",
             akousma_id,
@@ -707,7 +709,9 @@ def audio(akousma_id: str):
         record = store.get(akousma_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"akousma not found: {akousma_id}")
-        path = records.resolve_audio_path(store, record)
+        # Restrict HTTP file serving strictly to the store's audio root and skip
+        # per-slice full-file SHA-256 re-hashing on byte-range requests.
+        path = records.resolve_audio_path(store, record, store_only=True, verify=False)
         if path is None:
             raise HTTPException(status_code=404, detail="no resolvable audio for this memory")
         return FileResponse(path)
@@ -929,32 +933,36 @@ async def research_events(session_id: str) -> StreamingResponse:
 
 # ── realtime change feed ─────────────────────────────────────────────────────
 
+def _poll_changed_records(cursor_at: str, cursor_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    store = open_store()
+    try:
+        if not hasattr(store, "changed_since"):
+            return []
+        try:
+            return store.changed_since(cursor_at, after_id=cursor_id, limit=limit)
+        except TypeError:
+            return store.changed_since(cursor_at, limit=limit)
+    finally:
+        store.close()
+
+
 @app.get("/api/events")
 async def change_events() -> StreamingResponse:
     async def stream():
-        cursor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        # One long-lived read connection per subscriber instead of a fresh
-        # connect + DDL pass every poll; WAL autocommit reads always see the
-        # latest snapshot. Reopened once on any error.
-        store = None
-        try:
-            while True:
-                await asyncio.sleep(2.0)
-                try:
-                    if store is None:
-                        store = open_store()
-                    fresh = store.changed_since(cursor, limit=50) if hasattr(store, "changed_since") else []
-                except Exception:
-                    if store is not None:
-                        store.close()
-                    store = None
-                    continue
-                for record in fresh:
-                    cursor = max(cursor, str(record.get("created_at") or cursor))
-                    yield f"data: {json.dumps(records.card(record), ensure_ascii=False)}\n\n"
-        finally:
-            if store is not None:
-                store.close()
+        cursor_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        cursor_id = ""
+        while True:
+            await asyncio.sleep(2.0)
+            try:
+                fresh = await asyncio.to_thread(_poll_changed_records, cursor_at, cursor_id, 50)
+            except Exception:
+                continue
+            for record in fresh:
+                rec_at = str(record.get("created_at") or cursor_at)
+                rec_id = str(record.get("akousma_id") or "")
+                if (rec_at, rec_id) > (cursor_at, cursor_id):
+                    cursor_at, cursor_id = rec_at, rec_id
+                yield f"data: {json.dumps(records.card(record), ensure_ascii=False)}\n\n"
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -1210,6 +1218,8 @@ def listen_again(akousma_id: str, body: ListenAgainBody) -> dict[str, Any]:
     import time as _time
     import urllib.request
 
+    # Release the SQLite connection before the up-to-240s HTTP call to Oída so
+    # long model passes never pin open database handles or transactions.
     store = _store()
     try:
         record = store.get(akousma_id)
@@ -1218,213 +1228,224 @@ def listen_again(akousma_id: str, body: ListenAgainBody) -> dict[str, Any]:
         path = records.resolve_audio_path(store, record)
         if path is None:
             raise HTTPException(status_code=409, detail="this memory has no resolvable audio to listen to again")
-        try:
-            oida_url = validate_http_url(
-                str(load_settings().get("oida_url") or "http://127.0.0.1:8765"),
-                label="oída URL",
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        request = urllib.request.Request(
-            f"{oida_url}/gateway/listen",
-            data=_json.dumps({"path": str(path), "route_preset": body.preset, "remember": False}).encode("utf-8"),
-            headers={"Content-Type": "application/json", **_bound_owner_headers(oida_url, "oida")},
-            method="POST",
-        )
-        try:
-            # validate_http_url() excludes urllib's local-file and custom schemes.
-            with _owner_open(request, timeout=240) as response:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-                raw = response.read(4 * 1024 * 1024 + 1)
-                if len(raw) > 4 * 1024 * 1024:
-                    raise ValueError("oída response exceeds its size limit")
-                gateway_result = _json.loads(raw)
-                if not isinstance(gateway_result, dict):
-                    raise ValueError("oída response must be an object")
-        except Exception as exc:  # noqa: BLE001 — any transport failure reads the same to the user
-            raise HTTPException(status_code=502, detail=f"oída did not answer at {oida_url}: {exc}") from exc
-
-        event = gateway_result.get("listening_event") if isinstance(gateway_result.get("listening_event"), dict) else {}
-        if not event:
-            route_outcome = (
-                gateway_result.get("route_outcome")
-                if isinstance(gateway_result.get("route_outcome"), dict)
-                else None
-            )
-            raise HTTPException(
-                status_code=423,
-                detail={
-                    "message": "oída completed the request as a pre-listening decision; no listening revision was filed",
-                    "route_outcome": route_outcome,
-                },
-            )
-        command_output = gateway_result.get("command_output") if isinstance(gateway_result.get("command_output"), dict) else {}
-        aggregate = event.get("aggregate") if isinstance(event.get("aggregate"), dict) else {}
-        outputs = command_output.get("outputs") if isinstance(command_output.get("outputs"), list) else []
-        first_output = outputs[0] if outputs and isinstance(outputs[0], dict) else {}
-        listening_context = (
-            event.get("listening_context")
-            if isinstance(event.get("listening_context"), dict)
-            else first_output.get("listening_context")
-            if isinstance(first_output.get("listening_context"), dict)
-            else {}
-        )
-        compact = {
-            "route_preset": body.preset,
-            "event_id": event.get("id"),
-            "title": aggregate.get("title"),
-            "short_summary": aggregate.get("short_summary"),
-            "detailed_summary": aggregate.get("detailed_summary"),
-            "claims": command_output.get("claim_summary"),
-            "routes": event.get("routes"),
-            "apparatus": first_output.get("apparatus"),
-            "listening_context": listening_context or None,
-            "listening_provenance": event.get("listening_provenance"),
-            "listening_passes": event.get("listening_passes"),
-            "route_decisions": event.get("route_decisions"),
-            "perception_path": gateway_result.get("perception_path"),
-            "source_contract": gateway_result.get("contract"),
-        }
-        namespace = "akousmata.listen_again"
-        created_at = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
-        listening_entry = {
-            "contract": AKOUSMATA_CONTRACT,
-            "created_at": created_at,
-            "summary": compact.get("short_summary") or compact.get("title") or "fresh oída pass",
-            "payload": compact,
-        }
-
-        # A re-listening is a new record and an attributable revision. The
-        # earlier hearing remains intact; both records may reference the same
-        # content-addressed audio object.
-        import akousma as akousma_protocol
-
-        listening_id = str(event.get("id") or akousma_protocol.new_id("lst"))
-        routes = []
-        for route in event.get("routes") or []:
-            route_id = route.get("route_id") if isinstance(route, dict) else route
-            if isinstance(route_id, str) and route_id:
-                routes.append(route_id)
-        absence_items = []
-        for index, absence in enumerate(listening_context.get("honest_absences") or []):
-            if not isinstance(absence, dict):
-                continue
-            absence_items.append({
-                "id": str(absence.get("id") or akousma_protocol.new_id("abs")),
-                "kind": str(absence.get("kind") or "unavailable"),
-                "subject": str(absence.get("subject") or "unspecified evidence"),
-                "attributed_to": str(absence.get("attributed_to") or "oída listening boundary"),
-                "listening_id": listening_id,
-                **({"count": int(absence["count"])} if isinstance(absence.get("count"), int) else {}),
-                **({"note": str(absence["note"])} if absence.get("note") else {}),
-            })
-        producer_decisions = event.get("route_decisions") if isinstance(event.get("route_decisions"), list) else []
-        decision_items = []
-        for index, producer in enumerate(producer_decisions):
-            if not isinstance(producer, dict):
-                continue
-            authority = producer.get("authority") if isinstance(producer.get("authority"), dict) else {}
-            decision_items.append(akousma_protocol.route_decision(
-                str(producer.get("id") or f"decision-listen-again-{index + 1}"),
-                gate=str(producer.get("gate") or "input"),
-                outcome=str(producer.get("outcome") or "proceed"),
-                subject=str(producer.get("subject") or "explicit re-listening input"),
-                reason=str(producer.get("reason") or "Oída admitted the explicit re-listening request."),
-                actor=str(authority.get("actor") or "oida-gateway"),
-                decided_at=str(producer.get("decided_at") or created_at),
-                authority_mode=str(authority.get("mode") or "observe_only"),
-                listening_id=listening_id,
-                producer_contract="akouo/v0.9",
-                producer_decision_ref=str(producer.get("id") or "") or None,
-                covenant_ref=str(authority.get("covenant_ref") or "") or None,
-                granted_by=str(authority.get("granted_by") or "") or None,
-                requires_confirmation=bool(authority.get("requires_confirmation", False)),
-                reversible=bool(authority.get("reversible", True)),
-                note=str(producer.get("note") or "") or None,
-            ))
-        if not decision_items:
-            decision_items.append(akousma_protocol.route_decision(
-                "decision-listen-again-input",
-                gate="input",
-                outcome="proceed",
-                subject="explicit re-listening input",
-                reason="The user requested a fresh Oída pass for a retained audio reference.",
-                actor="akousmata-listen-again",
-                decided_at=created_at,
-                authority_mode="execute_scoped",
-                listening_id=listening_id,
-                producer_contract=AKOUSMATA_CONTRACT,
-                granted_by="explicit Listen again action",
-                requires_confirmation=False,
-                reversible=True,
-            ))
-        pass_ref = (
-            f"#/listening/{namespace}/payload/listening_passes/0"
-            if compact.get("listening_passes")
-            else None
-        )
-        provenance_ref = (
-            f"#/listening/{namespace}/payload/listening_provenance"
-            if compact.get("listening_provenance")
-            else None
-        )
-        auditum = akousma_protocol.auditum(
-            listenings=[{
-                "listening_id": listening_id,
-                "listener_id": str(event.get("listener_id") or gateway_result.get("perception_path") or "oida-gateway"),
-                "listener_type": "agent",
-                "created_at": created_at,
-                "report_namespace": namespace,
-                "contract": str(gateway_result.get("contract") or "oida/gateway/unknown"),
-                "context_ref": f"#/listening/{namespace}/payload/listening_context" if listening_context else None,
-                "apparatus_ref": f"#/listening/{namespace}/payload/apparatus" if compact.get("apparatus") else None,
-                "claim_set_ref": f"#/listening/{namespace}/payload/claims" if compact.get("claims") else None,
-                "route": routes,
-                "listening_pass_ref": pass_ref,
-                "listening_provenance_ref": provenance_ref,
-                "route_decision_refs": [item["decision_id"] for item in decision_items],
-            }],
-            honest_absences=absence_items,
-            route_decisions=decision_items,
-            revision={
-                "revision_id": akousma_protocol.new_id("rev"),
-                "revises_akousma_id": akousma_id,
-                "reason": "explicit listen-again pass through the OÍDA gateway",
-                "changes": [
-                    "fresh listening report",
-                    "fresh apparatus and context declaration",
-                    "fresh temporal pass, provenance, and route decisions",
-                ],
-                "created_at": created_at,
-            },
-        )
-        new_record = akousma_protocol.new_akousma(
-            audio=dict(record.get("audio") or {}),
-            originating_app="akousmata",
-            source_type="imported",
-            origin=str((record.get("provenance") or {}).get("origin") or "file"),
-            listening={namespace: listening_entry},
-            relations=[akousma_protocol.relation("same_source_as", akousma_id, note="explicit re-listening revision")],
-            tags=list(dict.fromkeys([*(record.get("tags") or []), "re-listening"])),
-            extensions={"akousmata.app": {"revision_trigger": "listen_again"}},
-            summary=listening_entry["summary"],
-            covenant=event.get("covenant") if isinstance(event.get("covenant"), dict) else None,
-            auditum=auditum,
-        )
-        source_provenance = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
-        for key in ("consent_status", "rights_note"):
-            if source_provenance.get(key) is not None:
-                new_record["provenance"][key] = source_provenance[key]
-        store.put(new_record)
-        wiki.ingest(store, new_record["akousma_id"])
-        return {
-            "namespace": namespace,
-            "listening": listening_entry,
-            "record": new_record,
-            "revision_of": akousma_id,
-            "gateway": {"contract": gateway_result.get("contract"), "perception_path": gateway_result.get("perception_path")},
-        }
     finally:
         store.close()
+
+    try:
+        oida_url = validate_http_url(
+            str(load_settings().get("oida_url") or "http://127.0.0.1:8765"),
+            label="oída URL",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    request = urllib.request.Request(
+        f"{oida_url}/gateway/listen",
+        data=_json.dumps({"path": str(path), "route_preset": body.preset, "remember": False}).encode("utf-8"),
+        headers={"Content-Type": "application/json", **_bound_owner_headers(oida_url, "oida")},
+        method="POST",
+    )
+    try:
+        # validate_http_url() excludes urllib's local-file and custom schemes.
+        with _owner_open(request, timeout=240) as response:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("oída response exceeds its size limit")
+            gateway_result = _json.loads(raw)
+            if not isinstance(gateway_result, dict):
+                raise ValueError("oída response must be an object")
+    except Exception as exc:  # noqa: BLE001 — any transport failure reads the same to the user
+        raise HTTPException(status_code=502, detail=f"oída did not answer at {oida_url}: {exc}") from exc
+
+    event = gateway_result.get("listening_event") if isinstance(gateway_result.get("listening_event"), dict) else {}
+    if not event:
+        route_outcome = (
+            gateway_result.get("route_outcome")
+            if isinstance(gateway_result.get("route_outcome"), dict)
+            else None
+        )
+        raise HTTPException(
+            status_code=423,
+            detail={
+                "message": "oída completed the request as a pre-listening decision; no listening revision was filed",
+                "route_outcome": route_outcome,
+            },
+        )
+    command_output = gateway_result.get("command_output") if isinstance(gateway_result.get("command_output"), dict) else {}
+    aggregate = event.get("aggregate") if isinstance(event.get("aggregate"), dict) else {}
+    outputs = command_output.get("outputs") if isinstance(command_output.get("outputs"), list) else []
+    first_output = outputs[0] if outputs and isinstance(outputs[0], dict) else {}
+    listening_context = (
+        event.get("listening_context")
+        if isinstance(event.get("listening_context"), dict)
+        else first_output.get("listening_context")
+        if isinstance(first_output.get("listening_context"), dict)
+        else {}
+    )
+    audio_route = event.get("audio_route") if isinstance(event.get("audio_route"), dict) else (
+        gateway_result.get("audio_route") if isinstance(gateway_result.get("audio_route"), dict) else None
+    )
+    compact = {
+        "route_preset": body.preset,
+        "event_id": event.get("id"),
+        "title": aggregate.get("title"),
+        "short_summary": aggregate.get("short_summary"),
+        "detailed_summary": aggregate.get("detailed_summary"),
+        "claims": command_output.get("claim_summary"),
+        "routes": event.get("routes"),
+        "apparatus": first_output.get("apparatus"),
+        "listening_context": listening_context or None,
+        "listening_provenance": event.get("listening_provenance"),
+        "listening_passes": event.get("listening_passes"),
+        "route_decisions": event.get("route_decisions"),
+        "perception_path": gateway_result.get("perception_path"),
+        "source_contract": gateway_result.get("contract"),
+        **({"audio_route": audio_route} if audio_route is not None else {}),
+    }
+    namespace = "akousmata.listen_again"
+    created_at = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+    listening_entry = {
+        "contract": AKOUSMATA_CONTRACT,
+        "created_at": created_at,
+        "summary": compact.get("short_summary") or compact.get("title") or "fresh oída pass",
+        "payload": compact,
+    }
+
+    # A re-listening is a new record and an attributable revision. The
+    # earlier hearing remains intact; both records may reference the same
+    # content-addressed audio object.
+    import akousma as akousma_protocol
+
+    listening_id = str(event.get("id") or akousma_protocol.new_id("lst"))
+    routes = []
+    for route in event.get("routes") or []:
+        route_id = route.get("route_id") if isinstance(route, dict) else route
+        if isinstance(route_id, str) and route_id:
+            routes.append(route_id)
+    absence_items = []
+    for index, absence in enumerate(listening_context.get("honest_absences") or []):
+        if not isinstance(absence, dict):
+            continue
+        absence_items.append({
+            "id": str(absence.get("id") or akousma_protocol.new_id("abs")),
+            "kind": str(absence.get("kind") or "unavailable"),
+            "subject": str(absence.get("subject") or "unspecified evidence"),
+            "attributed_to": str(absence.get("attributed_to") or "oída listening boundary"),
+            "listening_id": listening_id,
+            **({"count": int(absence["count"])} if isinstance(absence.get("count"), int) else {}),
+            **({"note": str(absence["note"])} if absence.get("note") else {}),
+        })
+    producer_decisions = event.get("route_decisions") if isinstance(event.get("route_decisions"), list) else []
+    decision_items = []
+    for index, producer in enumerate(producer_decisions):
+        if not isinstance(producer, dict):
+            continue
+        authority = producer.get("authority") if isinstance(producer.get("authority"), dict) else {}
+        decision_items.append(akousma_protocol.route_decision(
+            str(producer.get("id") or f"decision-listen-again-{index + 1}"),
+            gate=str(producer.get("gate") or "input"),
+            outcome=str(producer.get("outcome") or "proceed"),
+            subject=str(producer.get("subject") or "explicit re-listening input"),
+            reason=str(producer.get("reason") or "Oída admitted the explicit re-listening request."),
+            actor=str(authority.get("actor") or "oida-gateway"),
+            decided_at=str(producer.get("decided_at") or created_at),
+            authority_mode=str(authority.get("mode") or "observe_only"),
+            listening_id=listening_id,
+            producer_contract="akouo/v0.9",
+            producer_decision_ref=str(producer.get("id") or "") or None,
+            covenant_ref=str(authority.get("covenant_ref") or "") or None,
+            granted_by=str(authority.get("granted_by") or "") or None,
+            requires_confirmation=bool(authority.get("requires_confirmation", False)),
+            reversible=bool(authority.get("reversible", True)),
+            note=str(producer.get("note") or "") or None,
+        ))
+    if not decision_items:
+        decision_items.append(akousma_protocol.route_decision(
+            "decision-listen-again-input",
+            gate="input",
+            outcome="proceed",
+            subject="explicit re-listening input",
+            reason="The user requested a fresh Oída pass for a retained audio reference.",
+            actor="akousmata-listen-again",
+            decided_at=created_at,
+            authority_mode="execute_scoped",
+            listening_id=listening_id,
+            producer_contract=AKOUSMATA_CONTRACT,
+            granted_by="explicit Listen again action",
+            requires_confirmation=False,
+            reversible=True,
+        ))
+    pass_ref = (
+        f"#/listening/{namespace}/payload/listening_passes/0"
+        if compact.get("listening_passes")
+        else None
+    )
+    provenance_ref = (
+        f"#/listening/{namespace}/payload/listening_provenance"
+        if compact.get("listening_provenance")
+        else None
+    )
+    auditum = akousma_protocol.auditum(
+        listenings=[{
+            "listening_id": listening_id,
+            "listener_id": str(event.get("listener_id") or gateway_result.get("perception_path") or "oida-gateway"),
+            "listener_type": "agent",
+            "created_at": created_at,
+            "report_namespace": namespace,
+            "contract": str(gateway_result.get("contract") or "oida/gateway/unknown"),
+            "context_ref": f"#/listening/{namespace}/payload/listening_context" if listening_context else None,
+            "apparatus_ref": f"#/listening/{namespace}/payload/apparatus" if compact.get("apparatus") else None,
+            "claim_set_ref": f"#/listening/{namespace}/payload/claims" if compact.get("claims") else None,
+            "route": routes,
+            "listening_pass_ref": pass_ref,
+            "listening_provenance_ref": provenance_ref,
+            "route_decision_refs": [item["decision_id"] for item in decision_items],
+        }],
+        honest_absences=absence_items,
+        route_decisions=decision_items,
+        revision={
+            "revision_id": akousma_protocol.new_id("rev"),
+            "revises_akousma_id": akousma_id,
+            "reason": "explicit listen-again pass through the OÍDA gateway",
+            "changes": [
+                "fresh listening report",
+                "fresh apparatus and context declaration",
+                "fresh temporal pass, provenance, and route decisions",
+            ],
+            "created_at": created_at,
+        },
+    )
+    new_record = akousma_protocol.new_akousma(
+        audio=dict(record.get("audio") or {}),
+        originating_app="akousmata",
+        source_type="imported",
+        origin=str((record.get("provenance") or {}).get("origin") or "file"),
+        listening={namespace: listening_entry},
+        relations=[akousma_protocol.relation("same_source_as", akousma_id, note="explicit re-listening revision")],
+        tags=list(dict.fromkeys([*(record.get("tags") or []), "re-listening"])),
+        extensions={"akousmata.app": {"revision_trigger": "listen_again"}},
+        summary=listening_entry["summary"],
+        location=record.get("location") if isinstance(record.get("location"), dict) else None,
+        covenant=event.get("covenant") if isinstance(event.get("covenant"), dict) else None,
+        auditum=auditum,
+    )
+    source_provenance = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+    for key in ("consent_status", "rights_note"):
+        if source_provenance.get(key) is not None:
+            new_record["provenance"][key] = source_provenance[key]
+
+    write_store = _store()
+    try:
+        write_store.put(new_record)
+        wiki.ingest(write_store, new_record["akousma_id"])
+    finally:
+        write_store.close()
+    return {
+        "namespace": namespace,
+        "listening": listening_entry,
+        "record": new_record,
+        "revision_of": akousma_id,
+        "gateway": {"contract": gateway_result.get("contract"), "perception_path": gateway_result.get("perception_path")},
+    }
 
 
 # ── watcher status ───────────────────────────────────────────────────────────

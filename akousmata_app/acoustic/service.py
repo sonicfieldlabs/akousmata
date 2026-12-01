@@ -108,12 +108,16 @@ class Service:
         inventory=self.catalog.inventory()
         if asset_id and (asset_id not in inventory or inventory[asset_id]['sha256']!=exclude):
             raise ValueError('Query source removed, restricted or changed')
-        matches={}
-        for query in queries:
-            for row in self.index.search(query,inventory,scope=scope,limit=limit,exclude_source=exclude,include_generated=include_generated):
-                previous=matches.get(row['source_sha256'])
-                if previous is None or row['score']>previous['score']:matches[row['source_sha256']]=row
-        return dict(results=sorted(matches.values(),key=lambda r:-r['score'])[:limit],space=self.runtime.space,
+        results = self.index.search_many(
+            queries,
+            inventory,
+            scope=scope,
+            limit=limit,
+            exclude_source=exclude,
+            include_generated=include_generated,
+            prune=True,
+        )
+        return dict(results=results,space=self.runtime.space,
                     mode='sound' if asset_id else 'text',query_segments=len(queries),
                     query_receipt={'asset_id':asset_id,'source_sha256':exclude} if asset_id else encoded['receipt'],
                     limitations=['Cosine is not a probability or proof of source identity.',
