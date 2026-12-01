@@ -173,7 +173,7 @@ def inspect_bundle(data):
         raise ValueError("Malformed or unsupported bundle archive") from exc
 
 
-def import_bundle(store, data, *, supported_contracts):
+def import_bundle(store, data, *, supported_contracts, representation_adapter=None):
     if (
         not isinstance(supported_contracts, list)
         or not 1 <= len(supported_contracts) <= 32
@@ -214,6 +214,11 @@ def import_bundle(store, data, *, supported_contracts):
             # Validate admission before any writes; never downgrade evidence.
             from akousma.spectral import admit_record
             admit_record(record, supported_versions=["1.8.0"])
+        if record.get("schema_version") == "1.9.0":
+            if record.get("record_kind") == "representation_record":
+                raise ValueError("Canonical bundles do not carry representation custody objects")
+            if representation_adapter is None:
+                raise ValueError("Importing schema 1.9.0 records requires a representation-aware store adapter")
         # Private restoration is not disclosure admission. Keep the source's
         # historical consent and receiving claims without inventing rights.
         # The receiver's current forgetting ledger remains authoritative.
@@ -286,24 +291,42 @@ def import_bundle(store, data, *, supported_contracts):
     results = []
     # Existing store rechecks its current forgetting ledger on every put. No
     # database replacement or imported grant can override that authority.
-    for record in prepared:
-        old = store.get(record["akousma_id"])
-        if store.forgotten(record["akousma_id"]):
-            raise ValueError("Record was forgotten during import")
-        if old is None:
-            options = dict(adapter)
-            if record["schema_version"] == "1.8.0":
-                options["supported_versions"] = ["1.8.0"]
-            store.put(record, **options)
-        elif old != record:
-            raise ValueError("Identity changed during import")
-        results.append(
-            dict(
-                record_ref=record["akousma_id"],
-                outcome="reused" if old is not None else "retained",
-                audio="original locator retained; availability must be resolved separately",
+    # Commit all non-1.9 records in a single atomic transaction so a mid-bundle
+    # error leaves zero partial state.
+    has_19 = any(r["schema_version"] == "1.9.0" for r in prepared)
+    owns_tx = not has_19 and not store.conn.in_transaction
+    if owns_tx:
+        store.conn.execute("BEGIN IMMEDIATE")
+    try:
+        for record in prepared:
+            old = store.get(record["akousma_id"])
+            if store.forgotten(record["akousma_id"]):
+                raise ValueError("Record was forgotten during import")
+            if old is None:
+                options = dict(adapter)
+                if record["schema_version"] == "1.8.0":
+                    options["supported_versions"] = ["1.8.0"]
+                elif record["schema_version"] == "1.9.0":
+                    options["representation_adapter"] = representation_adapter
+                    options["supported_contracts"] = supported_contracts
+                if owns_tx:
+                    options["commit"] = False
+                store.put(record, **options)
+            elif old != record:
+                raise ValueError("Identity changed during import")
+            results.append(
+                dict(
+                    record_ref=record["akousma_id"],
+                    outcome="reused" if old is not None else "retained",
+                    audio="original locator retained; availability must be resolved separately",
+                )
             )
-        )
+        if owns_tx:
+            store.conn.commit()
+    except Exception:
+        if owns_tx and store.conn.in_transaction:
+            store.conn.rollback()
+        raise
     receipt = dict(
         contract="akousmata/bundle-import/v1",
         bundle_id=manifest["bundle_id"],

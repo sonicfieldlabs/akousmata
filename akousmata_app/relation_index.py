@@ -13,10 +13,50 @@ _PAYLOAD = """COALESCE((SELECT json_group_array(json(j.value))
  AND json_extract(j.value,'$.target_akousma_id')=relation_edges.to_id), '[]')"""
 
 
+_EXPECTED_TRIGGERS = frozenset({
+    "akousmata_relation_metadata_insert",
+    "akousmata_relation_metadata_record",
+    "relation_revision_akousmata_INSERT",
+    "relation_revision_akousmata_UPDATE",
+    "relation_revision_akousmata_DELETE",
+    "relation_revision_relation_edges_INSERT",
+    "relation_revision_relation_edges_UPDATE",
+    "relation_revision_relation_edges_DELETE",
+})
+
+
+def _schema_ready(conn) -> bool:
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(relation_edges)").fetchall()}
+    if "metadata_json" not in columns:
+        return False
+    state_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='relation_index_state'"
+    ).fetchone()
+    if state_table is None:
+        return False
+    triggers = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+    }
+    if not _EXPECTED_TRIGGERS.issubset(triggers):
+        return False
+    row = conn.execute("SELECT 1 FROM relation_index_state WHERE id=1").fetchone()
+    return row is not None
+
+
 def ensure(store):
+    if getattr(store, "_relation_index_ensured", False):
+        return
     conn = store.conn
+    if _schema_ready(conn):
+        store._relation_index_ensured = True
+        return
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if _schema_ready(conn):
+            conn.rollback()
+            store._relation_index_ensured = True
+            return
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(relation_edges)")}
         if "metadata_json" not in columns:
             conn.execute(
@@ -49,6 +89,7 @@ def ensure(store):
                     f"CREATE TRIGGER IF NOT EXISTS relation_revision_{table}_{action} AFTER {action} ON {table} BEGIN UPDATE relation_index_state SET revision=revision+1 WHERE id=1; END"
                 )
         conn.commit()
+        store._relation_index_ensured = True
     except Exception:
         conn.rollback()
         raise

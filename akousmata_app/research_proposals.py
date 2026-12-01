@@ -13,37 +13,72 @@ from akousmata_app.listening_relations import digest
 _LOCK = threading.RLock()
 
 
+_EXPECTED_TABLES = frozenset({"research_requests", "research_review_events", "research_changes"})
+_EXPECTED_TRIGGERS = frozenset({"research_changed_insert", "research_forgotten", "research_changed_update"})
+
+
+def _schema_ready(conn) -> bool:
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if not _EXPECTED_TABLES.issubset(tables):
+        return False
+    triggers = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+    }
+    return _EXPECTED_TRIGGERS.issubset(triggers)
+
+
 def ensure(store):
-    initial = (
-        store.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='research_changes'"
-        ).fetchone()
-        is None
-    )
-    store.conn.executescript("""
-    CREATE TABLE IF NOT EXISTS research_requests (
-      request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
-      record_id TEXT NOT NULL, record_json TEXT);
-    CREATE TABLE IF NOT EXISTS research_review_events (
-      event_id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_ref TEXT NOT NULL,
-      event_json TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS research_reviews_proposal ON research_review_events(proposal_ref,event_id);
-    CREATE TABLE IF NOT EXISTS research_changes (record_id TEXT PRIMARY KEY);
-    CREATE TRIGGER IF NOT EXISTS research_changed_insert AFTER INSERT ON akousmata
-      BEGIN INSERT OR IGNORE INTO research_changes VALUES(NEW.akousma_id); END;
-    CREATE TRIGGER IF NOT EXISTS research_forgotten AFTER DELETE ON akousmata
-      BEGIN UPDATE research_requests SET state='forgotten',record_json=NULL WHERE record_id=OLD.akousma_id;
-      DELETE FROM research_review_events WHERE proposal_ref=OLD.akousma_id;
-      INSERT OR IGNORE INTO research_changes VALUES(OLD.akousma_id); END;
-    CREATE TRIGGER IF NOT EXISTS research_changed_update AFTER UPDATE OF record ON akousmata
-      WHEN OLD.record != NEW.record
-      BEGIN INSERT OR IGNORE INTO research_changes VALUES(NEW.akousma_id); END;
-    """)
-    if initial:
-        store.conn.execute(
-            "INSERT OR IGNORE INTO research_changes SELECT akousma_id FROM akousmata"
+    if getattr(store, "_research_proposals_ensured", False):
+        return
+    conn = store.conn
+    if _schema_ready(conn):
+        store._research_proposals_ensured = True
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if _schema_ready(conn):
+            conn.rollback()
+            store._research_proposals_ensured = True
+            return
+        initial = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_changes'"
+            ).fetchone()
+            is None
         )
-        store.conn.commit()
+        for ddl in (
+            """CREATE TABLE IF NOT EXISTS research_requests (
+              request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
+              record_id TEXT NOT NULL, record_json TEXT)""",
+            """CREATE TABLE IF NOT EXISTS research_review_events (
+              event_id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_ref TEXT NOT NULL,
+              event_json TEXT NOT NULL)""",
+            "CREATE INDEX IF NOT EXISTS research_reviews_proposal ON research_review_events(proposal_ref,event_id)",
+            "CREATE TABLE IF NOT EXISTS research_changes (record_id TEXT PRIMARY KEY)",
+            """CREATE TRIGGER IF NOT EXISTS research_changed_insert AFTER INSERT ON akousmata
+              BEGIN INSERT OR IGNORE INTO research_changes VALUES(NEW.akousma_id); END""",
+            """CREATE TRIGGER IF NOT EXISTS research_forgotten AFTER DELETE ON akousmata
+              BEGIN UPDATE research_requests SET state='forgotten',record_json=NULL WHERE record_id=OLD.akousma_id;
+              DELETE FROM research_review_events WHERE proposal_ref=OLD.akousma_id;
+              INSERT OR IGNORE INTO research_changes VALUES(OLD.akousma_id); END""",
+            """CREATE TRIGGER IF NOT EXISTS research_changed_update AFTER UPDATE OF record ON akousmata
+              WHEN OLD.record != NEW.record
+              BEGIN INSERT OR IGNORE INTO research_changes VALUES(NEW.akousma_id); END""",
+        ):
+            conn.execute(ddl)
+        if initial:
+            conn.execute(
+                "INSERT OR IGNORE INTO research_changes SELECT akousma_id FROM akousmata"
+            )
+        conn.commit()
+        store._research_proposals_ensured = True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _text(value):

@@ -8,14 +8,14 @@ resolution-markers = [
 
 [[package]]
 name = "akouo-contract"
-version = "0.12.1"
-source = { path = "vendor/akouo_contract-0.12.1-py3-none-any.whl" }
+version = "0.13.2"
+source = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akouo_contract-0.12.1-py3-none-any.whl", hash = "sha256:e67176aef00f028dc2c4448d6d59052c510952a8b0674114f2f5cb77c7a2841a" },
+    { filename = "akouo_contract-0.13.2-py3-none-any.whl", hash = "sha256:b1b8861abbb2a0582276f389423e2262edfa296102db9715570733a2c665b872" },
 ]
 
 [package.metadata]
@@ -26,14 +26,14 @@ requires-dist = [
 
 [[package]]
 name = "akousma"
-version = "0.11.0"
-source = { path = "vendor/akousma-0.11.0-py3-none-any.whl" }
+version = "0.11.1"
+source = { path = "vendor/akousma-0.11.1-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.11.0-py3-none-any.whl", hash = "sha256:3f5e086d285ac36bf80be506d85756f7934d76357cd77822e114dccf6a0e87ca" },
+    { filename = "akousma-0.11.1-py3-none-any.whl", hash = "sha256:95316708691bbde33b2a33a35cf92ce5c883f986b155c02e4f03b076dfca7174" },
 ]
 
 [package.metadata]
@@ -46,7 +46,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.10.1"
+version = "0.10.2"
 source = { editable = "." }
 dependencies = [
     { name = "akouo-contract" },
@@ -69,8 +69,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "akouo-contract", path = "vendor/akouo_contract-0.12.1-py3-none-any.whl" },
-    { name = "akousma", path = "vendor/akousma-0.11.0-py3-none-any.whl" },
+    { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
+    { name = "akousma", path = "vendor/akousma-0.11.1-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },

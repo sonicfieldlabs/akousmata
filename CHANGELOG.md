@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.10.2 — 2026-12-01
+
+- Read-lock elimination: `relation_index.ensure()` and
+  `research_proposals.ensure()` check schema readiness read-only before
+  acquiring `BEGIN IMMEDIATE`, eliminating write-lock storms on read-only
+  `open_store()` and `GET` requests. `_revision_index()` scans only rows where
+  `revision_of IS NOT NULL`.
+- Watcher cross-process safety and poison resilience: `watcher.run_once()`
+  acquires a cross-process `fcntl.flock` lockfile (`.watcher.lock`) and an
+  in-process run lock, writes `watcher-state.json` via unique `mkstemp` +
+  `fsync` + `os.replace`, prevents duplicate threads after `stop()`, and
+  dead-letters poison records while advancing the durable cursor.
+- Security and server hardening: `GET /api/audio/{id}` restricts file serving
+  to canonical objects inside `store.objects_dir` and passes `verify=False` to
+  avoid full-file SHA-256 re-hashing on every byte-range slice; `GET /api/events`
+  runs SQLite polls via `asyncio.to_thread` with a `(created_at, akousma_id)`
+  keyset cursor so same-second records are never dropped; `POST /api/records/{id}/listen-again`
+  closes SQLite before the up-to-240s Oída HTTP call and preserves source
+  `location` and `audio_route`; `POST /api/records/{id}/forget` avoids running
+  `reconcile_derivatives()` twice on `SpectralStore`; `list_records()` pushes
+  `representation_record` exclusion into SQL before `LIMIT`/`OFFSET`.
+- Bundles and acoustic index: `bundles.import_bundle()` commits non-1.9 imports
+  in a single `BEGIN IMMEDIATE` transaction (rolling back cleanly on mid-bundle
+  failure) and adds schema `1.9.0` adapter handling; `acoustic.Index` enables
+  SQLite `WAL` mode and `busy_timeout=5000`, and `Service.query()` prunes and
+  scans vectors once per sound query via `search_many()`.
+
 ## 0.10.1 — 2026-11-14
 
 - The navigator opens a tab from its address, and the Runs tab one run:
