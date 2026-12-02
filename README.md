@@ -1,11 +1,13 @@
 # akousmata — the listening navigator
 
-The 0.10.1 release (GitHub, 14 November 2026) opens a tab, and one run, from the page's address. The 0.10.0 release keeps and recalls listening runs: a run's memory and the
-circuit of moves its records carry (`/api/runs`, `/api/circuits`, a Runs tab
-drawing a run as cords, knots and ties), on akousma 0.11.0. The 0.9.1 release
-(GitHub, 14 October 2026) added a private inscription reader and versioned owner
-APIs for text works, source registries, projections, comparison, selected export
-and prepared returns. See [Inscriptions and textual works](docs/representations.md).
+Akousmata (`0.10.2`, built on `akousma 0.11.1` and `akouo-contract 0.13.2`; see
+[CHANGELOG.md](CHANGELOG.md) for release history) is the local-first library and
+run navigator for the Listening Stack. It recalls listening runs and circuits
+(`/api/runs`, `/api/circuits`, with a Runs tab drawing cords, knots, and ties),
+opens tabs and individual runs directly from URLs, and includes a private
+inscription reader and versioned owner APIs for text works, source registries,
+projections, comparison, selected export, and prepared returns
+([Inscriptions and textual works](docs/representations.md)).
 
 Centaur workspace launches set an immutable workspace ID and process generation.
 `GET /owner/identity` reads that binding without opening or migrating the store;
@@ -27,9 +29,6 @@ Every memory carries provenance and causal lineage ("made from") plus typed
 kinship ("belongs with"): variants, recurrences, series, responses. A heard
 memory carries attributable listenings; a gate that closed before hearing can
 instead carry a decision-only auditum without pretending that sound occurred.
-
-Source version: `0.10.1`, on the 0.10.0 release (GitHub, 4 November 2026). The Phase 17
-inscription cohort is recorded in [the Phase 17 package record](docs/listening-md-phase17.md).
 
 ## What it is
 
