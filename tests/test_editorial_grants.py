@@ -18,7 +18,7 @@ def owned(tmp_path):
 
 
 def authorize(store, record, **changes):
-    values = {"reviewer_group": "Antikythera editorial board", "expected_record_sha256": publication._digest(record),
+    values = {"reviewer_group": "Editorial review board", "expected_record_sha256": publication._digest(record),
               "authorized_by": "fixture owner", "basis": "private review only",
               "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat()}
     values.update(changes)
@@ -32,7 +32,7 @@ def test_private_grant_never_creates_public_visibility_or_mutates_record(owned):
     assert grant["revision"] == 1 and grant["audio_authorized"] is False
     assert publication.public_page(store)["records"] == []
     assert publication.grant_status(store, record["akousma_id"])["state"] == "unpublished"
-    assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="Antikythera editorial board")["state"] == "granted"
+    assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="Editorial review board")["state"] == "granted"
     assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="other group")["state"] == "unpublished"
     assert store.get(record["akousma_id"]) == before
 
@@ -62,7 +62,7 @@ def test_changed_record_and_consent_invalidate_grant(owned):
     authorize(store, record)
     record["summary"] = "changed"
     store.put(record)
-    assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="Antikythera editorial board")["state"] == "stale"
+    assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="Editorial review board")["state"] == "stale"
     record["provenance"]["consent_status"] = "unknown"
     store.put(record)
     with pytest.raises(ValueError, match="consent"):
@@ -107,7 +107,7 @@ def test_private_grant_revocation_does_not_revoke_public_grant(owned):
     store, record = owned
     publication.grant(store, record["akousma_id"], ["summary"])
     authorize(store, record)
-    editorial_grants.revoke(store, record["akousma_id"], reviewer_group="Antikythera editorial board", authorized_by="owner", basis="private withdrawal")
+    editorial_grants.revoke(store, record["akousma_id"], reviewer_group="Editorial review board", authorized_by="owner", basis="private withdrawal")
     assert publication.grant_status(store, record["akousma_id"])["state"] == "granted"
     publication.revoke(store, record["akousma_id"])
-    assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="Antikythera editorial board")["state"] == "revoked"
+    assert editorial_grants.grant_status(store, record["akousma_id"], reviewer_group="Editorial review board")["state"] == "revoked"
