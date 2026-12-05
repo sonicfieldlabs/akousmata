@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -55,8 +56,36 @@ app = FastAPI(title="akousmata", version=__version__, lifespan=lifespan)
 app.include_router(representation_router(open_store))
 _REQUEST_BOUNDARY = RequestBoundary.from_env()
 public_router = APIRouter(prefix="/api/public")
-_WORKSPACE_ID = os.getenv("LISTENINGSTACK_WORKSPACE_ID")
-_WORKSPACE_GENERATION = os.getenv("LISTENINGSTACK_WORKSPACE_GENERATION")
+def _compat_env(canonical: str, *legacy: str) -> str | None:
+    current = os.getenv(canonical)
+    source = canonical
+    for name in legacy:
+        former = os.getenv(name)
+        if former is None:
+            continue
+        if current is None:
+            current, source = former, name
+        elif current != former:
+            raise ValueError(f"{source} conflicts with legacy {name}")
+    return current
+
+
+def _compat_header(headers: Mapping[str, str], canonical: str, *legacy: str) -> str | None:
+    current = headers.get(canonical)
+    source = canonical
+    for name in legacy:
+        former = headers.get(name)
+        if former is None:
+            continue
+        if current is None:
+            current, source = former, name
+        elif current != former:
+            raise ValueError(f"{source} conflicts with legacy {name}")
+    return current
+
+
+_WORKSPACE_ID = _compat_env("KHIPU_WORKSPACE_ID", "TELAR_WORKSPACE_ID", "LISTENINGSTACK_WORKSPACE_ID")
+_WORKSPACE_GENERATION = _compat_env("KHIPU_WORKSPACE_GENERATION", "TELAR_WORKSPACE_GENERATION", "LISTENINGSTACK_WORKSPACE_GENERATION")
 _WORKSPACE_BINDING = hashlib.sha256(
     json.dumps(
         ["akousmata", _WORKSPACE_ID, _WORKSPACE_GENERATION, str(store_root().expanduser().resolve())],
@@ -109,6 +138,9 @@ def _bound_owner_headers(base_url: str, owner: str) -> dict[str, str]:
     ):
         raise HTTPException(status_code=409, detail=f"{owner} workspace binding does not match Akousmata")
     return {
+        "X-Khipu-Workspace": _WORKSPACE_ID,
+        "X-Khipu-Generation": _WORKSPACE_GENERATION,
+        "X-Khipu-Binding": identity["binding"],
         "X-Centaur-Workspace": _WORKSPACE_ID,
         "X-Centaur-Generation": _WORKSPACE_GENERATION,
         "X-Centaur-Binding": identity["binding"],
@@ -121,11 +153,14 @@ async def workspace_admission(request: Request, call_next):
     if rejection is not None:
         return rejection
     if _WORKSPACE_ID and _WORKSPACE_GENERATION and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
-        supplied = (
-            request.headers.get("x-centaur-workspace"),
-            request.headers.get("x-centaur-generation"),
-            request.headers.get("x-centaur-binding"),
-        )
+        try:
+            supplied = (
+                _compat_header(request.headers, "x-khipu-workspace", "x-telar-workspace", "x-centaur-workspace"),
+                _compat_header(request.headers, "x-khipu-generation", "x-telar-generation", "x-centaur-generation"),
+                _compat_header(request.headers, "x-khipu-binding", "x-telar-binding", "x-centaur-binding"),
+            )
+        except ValueError:
+            supplied = None
         if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
             return JSONResponse(status_code=409, content={"detail": "akousmata refused a stale or mismatched workspace binding"})
     return await call_next(request)
