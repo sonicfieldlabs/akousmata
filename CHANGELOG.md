@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.3 — 2026-12-07
+
+- Workspace binding reads Khipu's canonical names. The workspace id and
+  generation come from `KHIPU_WORKSPACE_*`, with `TELAR_*` and
+  `LISTENINGSTACK_*` still read; requests are admitted with `X-Khipu-*`,
+  `X-Telar-*` or `X-Centaur-*` headers, and two spellings with different values
+  are refused. Calls to other owners send both `X-Khipu-*` and `X-Centaur-*`.
+- Built on `akousma` 0.11.2, whose store waits up to 30 seconds for a busy
+  database. Superseded vendored wheels removed.
+- Unit-tested; not runtime-qualified with a model.
+
 ## 0.10.2 — 2026-12-01
 
 - Read-lock elimination: `relation_index.ensure()` and

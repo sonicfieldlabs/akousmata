@@ -6,5 +6,5 @@ akousma is one sound's memory, the akousmata is the network those memories
 weave — this app is how you walk it.
 """
 
-__version__ = "0.10.2"
+__version__ = "0.10.3"
 AKOUSMATA_CONTRACT = "akousmata/v0.8"
