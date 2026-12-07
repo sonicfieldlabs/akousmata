@@ -1,6 +1,6 @@
 # akousmata — the listening navigator
 
-Akousmata (`0.10.2`, built on `akousma 0.11.1` and `akouo-contract 0.13.2`; see
+Akousmata (`0.10.3`, built on `akousma 0.11.2` and `akouo-contract 0.13.2`; see
 [CHANGELOG.md](CHANGELOG.md) for release history) is the local-first library and
 run navigator for the Listening Stack. It recalls listening runs and circuits
 (`/api/runs`, `/api/circuits`, with a Runs tab drawing cords, knots, and ties),
