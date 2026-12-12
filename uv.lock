@@ -26,14 +26,14 @@ requires-dist = [
 
 [[package]]
 name = "akousma"
-version = "0.11.2"
-source = { path = "vendor/akousma-0.11.2-py3-none-any.whl" }
+version = "0.11.3"
+source = { path = "vendor/akousma-0.11.3-py3-none-any.whl" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.11.2-py3-none-any.whl", hash = "sha256:8496f54976408139a5e90bfba4ecfff3732795340925605f228bdc0d99e16b9f" },
+    { filename = "akousma-0.11.3-py3-none-any.whl", hash = "sha256:b9049b4b4a61821472eee20afbacfc007bd8cca80e6f54a6cb67ec193ed2e20c" },
 ]
 
 [package.metadata]
@@ -46,7 +46,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.10.3"
+version = "0.10.4"
 source = { editable = "." }
 dependencies = [
     { name = "akouo-contract" },
@@ -70,7 +70,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
-    { name = "akousma", path = "vendor/akousma-0.11.2-py3-none-any.whl" },
+    { name = "akousma", path = "vendor/akousma-0.11.3-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
