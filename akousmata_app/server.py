@@ -1686,10 +1686,9 @@ def score_projection(body: dict[str, Any]):
 
 @app.get("/api/capabilities")
 def model_ecology_capabilities():
-    from akousmata_app.acoustic.api import service
-    return dict(contract="listening-stack/capability-catalog/v1", owner="akousmata",
-        deployments=service().runtime.registry.catalog(), legacy_models=[],
-        embedding_policy="Same pinned model revision, preprocessing, pooling, dimensions and metric required; legacy vectors retained but excluded from cosine")
+    from akousmata_app.acoustic.capabilities import catalog
+
+    return catalog()
 
 
 from akousmata_app.acoustic.api import router as acoustic_router

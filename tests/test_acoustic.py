@@ -28,6 +28,14 @@ def test_index_reuse_space_isolation_and_deleted_restricted_assets(tmp_path):
     other={**SPACE,'revision':'d'*40}
     assert index.search(dict(space=other,vector=[1.,0.,0.]),{'one':a})==[]
     assert index.search(segment(a['sha256'])['embedding'],{})==[]
+    # A query with no visible assets must never destroy a binding.
+    assert index.cached(space,a['sha256'],0,1)
+    assert not index.prune({},space=space,generation=index.generation())
+    from akousmata_app.acoustic.catalog import Inventory
+    empty=Inventory()
+    empty.complete=True
+    empty.revision="fresh"
+    assert index.prune(empty,space=space,generation=index.generation())
     assert index.cached(space,a['sha256'],0,1) is None
 
 
@@ -62,7 +70,12 @@ def test_backfill_is_additive_idempotent_and_rechecks_permission(tmp_path):
     service.index_asset(a,lambda:None,job);service.index_asset(a,lambda:None,job)
     assert len(calls)==1 and job==dict(new_segments=1,reused_segments=1)
     assert (tmp_path/'audio.wav').read_bytes()==before
-    service.index.prune({});calls.clear()
+    from akousmata_app.acoustic.catalog import Inventory
+    empty=Inventory()
+    empty.complete=True
+    empty.revision="fresh"
+    service.index.prune(empty,space=service.runtime.space_id,generation=service.index.generation())
+    calls.clear()
     old=service.runtime.encode
     def revoke(items,cancel):
         value=old(items,cancel);rows.clear();return value
@@ -121,7 +134,7 @@ def test_real_subprocess_is_stopped_before_admission_released(tmp_path,monkeypat
     import sys
     script=tmp_path/'worker.py';marker=tmp_path/'started'
     script.write_text('import pathlib,time\npathlib.Path('+repr(str(marker))+').touch()\ntime.sleep(30)\n')
-    runtime=Runtime();runtime.error=None;runtime.entry=dict(manifest=dict(id='fake'),model=str(tmp_path),worker=str(script),python=sys.executable)
+    runtime=Runtime();runtime.error=None;runtime.adapter='clap-local';runtime.entry=dict(manifest=dict(id='fake', measured_peak_memory_mib=64),model=str(tmp_path),worker=str(script),python=sys.executable)
     runtime.registry=SimpleNamespace(require=lambda *a:None);runtime.verify=lambda m:[]
     event=threading.Event();errors=[]
     def cancel():
@@ -172,3 +185,91 @@ def test_generated_ancestry_survives_recording_and_exact_memory_alias(tmp_path,m
         assert all(row['generated'] for row in inventory.values())
         assert inventory['record:review']['generated']
     finally:db.close()
+
+
+def test_mock_identity_intervals_filtered_clusters_and_revocation(tmp_path):
+    from akousmata_app.acoustic.runtime import MockRuntime
+    service, a, rows, _ = harness(tmp_path)
+    service.runtime = MockRuntime()
+    a["tags"] = ["field"]
+    job = dict(new_segments=0, reused_segments=0, interval=[0.25,0.75])
+    service.index_asset(a, lambda: None, job)
+    service.index_asset(a, lambda: None, job)
+    assert (job["new_segments"],job["reused_segments"]) == (1,1)
+    response = service.query(text="tone",tags=["field"])
+    assert response["results"][0]["segment"]["mock"]
+    assert response["space"]["model"] == "mock"
+    assert not service.query(text="tone",tags=["excluded"])["results"]
+    assert service.query(audio_path=a["path"],start_seconds=0.25,end_seconds=0.75)["query_segments"] == 1
+    assert service.cluster(dimensions=3)["points"][0]["coordinates"] == [0.,0.,0.]
+    assert not service.cluster(tags=["excluded"])["points"]
+    with pytest.raises(ValueError):
+        service.query(audio_path=str(tmp_path / "elsewhere.wav"))
+    rows.clear()
+    assert not service.cluster()["points"]
+    assert not service.query(text="tone")["results"]
+
+
+def test_cached_matrix_invalidates_across_process_connections_and_spaces(tmp_path):
+    from akousmata_app.acoustic.index import identity
+    first=Index(tmp_path)
+    second=Index(tmp_path)
+    a,b=asset(),asset("two","e"*64)
+    rows={"one":a,"two":b}
+    s=segment(a["sha256"])
+    first.save_asset("one",identity(SPACE),a["sha256"],[s])
+    assert len(first.search(s["embedding"],rows)) == 1
+    second.save_asset("two",identity(SPACE),b["sha256"],[segment(b["sha256"])])
+    assert len(first.search(s["embedding"],rows)) == 2
+    with pytest.raises(ValueError):
+        first.search_many([s["embedding"],dict(space={**SPACE,"pooling":"other"},vector=[1,0,0])],rows)
+
+
+@pytest.mark.parametrize("adapter,width,text", [
+    ("clap-local",512,True),("mert-95m",768,False),("muq",1024,False),("muq-mulan",512,True)])
+def test_mock_encoders_have_separate_spaces_and_modality_limits(adapter,width,text,tmp_path):
+    from akousmata_app.acoustic.runtime import MockRuntime
+    runtime = MockRuntime("mock:"+adapter)
+    path = tmp_path/"source.wav"
+    sf.write(path,np.zeros(1000),1000)
+    inputs = [dict(path=path, seconds=1)]
+    a, = runtime.encode(inputs)
+    assert a == runtime.encode(inputs)[0] and a["receipt"]["mock"]
+    assert len(a["embedding"]["vector"]) == width
+    assert a["deployment_id"] == "mock:"+adapter
+    if text:
+        assert runtime.encode([dict(text="fixture")])[0]["receipt"]["mock"]
+    else:
+        with pytest.raises(ValueError):
+            runtime.encode([dict(text="fixture")])
+
+
+def test_capabilities_do_not_initialize_the_index_or_recover_jobs(tmp_path, monkeypatch):
+    from akousmata_app.server import model_ecology_capabilities
+    from akousmata_app.acoustic import service
+
+    monkeypatch.setenv("LISTENINGSTACK_RESOURCE_DIR", str(tmp_path / "leases"))
+    monkeypatch.setattr(service, "Index", lambda *args: pytest.fail("opened the acoustic index"))
+    monkeypatch.delenv("AKOUSMATA_CLAP_CONFIG", raising=False)
+    response = model_ecology_capabilities()
+    assert response["deployments"] == [] and not response["simulated"]
+    rows = response["default_encoder_options"]
+    assert len(rows) == 4 and not any(row["state"]["available"] for row in rows)
+    assert rows[0]["controls"]["operations"] == ["embed_audio", "embed_text"]
+    assert rows[1]["controls"]["operations"] == ["embed_audio"]
+    monkeypatch.setenv("AKOUSMATA_CLAP_CONFIG", "mock")
+    assert model_ecology_capabilities()["simulated"]
+    assert not (tmp_path / "leases").exists()
+
+
+def test_mock_selection_never_reads_deployment_paths(monkeypatch):
+    from akousmata_app.acoustic import api, capabilities
+
+    monkeypatch.setattr(capabilities, "signature", lambda path: pytest.fail("path lookup"))
+    monkeypatch.setattr(api, "instance", lambda root, runtime: runtime)
+    adapter = next(iter(capabilities.ENCODERS))
+    for name in ("mock", f"mock:{adapter}"):
+        assert api.service(name) is api.service(name)
+        assert api.service(name).name == name
+    with pytest.raises(ValueError):
+        api.service("mock:../invalid")
