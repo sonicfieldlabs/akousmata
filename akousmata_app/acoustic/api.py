@@ -1,7 +1,5 @@
-import json
 import os
 from functools import lru_cache
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -61,34 +59,38 @@ class Backfill(Source):
 
 
 @lru_cache(maxsize=12)
-def instance(root, config):
-    from .runtime import MockRuntime, Runtime
-
-    if config == "mock" or (config and config.startswith("mock:")):
-        return Service(root, runtime=MockRuntime(config))
-    return Service(root, runtime=Runtime(config))
+def instance(root, runtime):
+    return Service(root, runtime=runtime)
 
 
 def service(model_id=None):
+    from .capabilities import alternate, collection, encoder, host_refusal
+
     if model_id == "mock" or (model_id and model_id.startswith("mock:")):
-        return instance(str(store_root()), model_id)
-    config = os.getenv("AKOUSMATA_EMBEDDINGS_CONFIG")
-    if model_id and config:
-        path = json.loads(Path(config).read_text())["deployments"].get(model_id)
-        if path:
-            owner = instance(str(store_root()), path)
-            if not owner.runtime.error and owner.runtime.entry["manifest"]["id"] == model_id:
-                return owner
-            raise ValueError("Deployment could not be verified")
-    if model_id and model_id != "clap-local":
-        raise ValueError("Selected encoder is unavailable")
-    return instance(str(store_root()), os.getenv("AKOUSMATA_CLAP_CONFIG"))
+        runtime = encoder(model_id)
+    elif model_id:
+        entries = collection()
+        if model_id in entries:
+            runtime = alternate(model_id, entries[model_id])
+            if not runtime or host_refusal(
+                runtime.entry["manifest"].get("profile", {})
+            ):
+                raise ValueError("Deployment could not be verified on this host")
+        elif model_id == "clap-local":
+            runtime = encoder(os.getenv("AKOUSMATA_CLAP_CONFIG"))
+        else:
+            raise ValueError("Selected encoder is unavailable")
+    else:
+        runtime = encoder(os.getenv("AKOUSMATA_CLAP_CONFIG"))
+    return instance(str(store_root()), runtime)
 
 
 def call(operation, *args, **kwargs):
     try:
         model_id = kwargs.pop("model_id", None)
-        return getattr(service(model_id) if model_id else service(), operation)(*args, **kwargs)
+        return getattr(service(model_id) if model_id else service(), operation)(
+            *args, **kwargs
+        )
     except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
@@ -97,22 +99,51 @@ def call(operation, *args, **kwargs):
         raise HTTPException(503, "Local acoustic service unavailable") from exc
 
 
-@router.get("/status")
-def status(model_id: str | None = None):
-    summary = call("status", model_id=model_id)
-    config = os.getenv("AKOUSMATA_EMBEDDINGS_CONFIG")
-    deployments = []
-    if config:
-        from .runtime import ENCODERS
+def discovery(model_id=None):
+    """Never instantiate Service. An explicit unknown ID cannot select the default."""
+    from .capabilities import catalog
 
-        try:
-            entries = json.loads(Path(config).read_text())["deployments"]
-            for name in ENCODERS:
-                if name in entries:
-                    deployments.append(name)
-        except (OSError, KeyError, TypeError, ValueError):
-            pass
-    return dict(summary, configured_models=deployments)
+    view = catalog()
+    options = view["encoder_deployments"]
+    if model_id:
+        selected = next(
+            (row for row in options if row["identity"]["deployment"] == model_id), None
+        )
+    else:
+        selected = next(
+            (
+                row
+                for row in view["default_encoder_options"]
+                if row["state"]["configured"]
+            ),
+            None,
+        )
+    simulated = model_id == "mock" or (not model_id and view["simulated"])
+    return dict(
+        available=simulated or bool(selected and selected["state"]["available"]),
+        reason=None
+        if simulated
+        else selected["state"]["reason"]
+        if selected
+        else "No verified deployment selected.",
+        simulated=simulated,
+        space=selected["identity"]["space"] if selected else None,
+        selected=selected,
+        encoder_deployments=options,
+        configured_models=[
+            row["identity"]["deployment"] for row in options if row["state"]["admitted"]
+        ],
+    )
+
+
+@router.get("/status")
+def status(model_id: str | None = None, catalog_only: bool = False):
+    if catalog_only:
+        return discovery(model_id)
+    summary = call("status", model_id=model_id)
+    from .capabilities import collection
+
+    return dict(summary, configured_models=list(collection()))
 
 
 @router.post("/query")

@@ -54,9 +54,13 @@ class Runtime:
                 self.space=self.entry['space']
                 parsed=embedding(dict(space=self.space,vector=[1.0]*dims))
                 if parsed is None:raise ValueError('Invalid encoder space')
+                if self.space['dimensions']!=dims or self.space['model']!=name:
+                    raise ValueError('Encoder space does not match adapter')
+                if 'profile' in manifest and set(manifest['profile']['modalities'])!={op.removeprefix('embed_') for op in manifest['capabilities']}:
+                    raise ValueError('Encoder modalities do not match operations')
                 self.space_id=parsed[0]
                 self.error=None
-        except (OSError,ValueError,KeyError,TypeError):
+        except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError):
             self.error='Embedding deployment unavailable or unverified'
 
     def verify(self, manifest):
@@ -67,7 +71,7 @@ class Runtime:
                 if digest(path)!=sha:return ['Artifact changed: '+Path(path).name]
             for path in [e['worker'],str(Path(e['python']).resolve()),e['receipt'],e['lock']]:
                 if path not in e['artifacts']:return ['Unverified runtime component']
-            versions=json.loads(subprocess.check_output([e['python'],'-c',
+            versions=json.loads(subprocess.check_output([e['python'],'-IB','-c',
                 'import importlib.metadata,json;print(json.dumps({d.metadata["Name"].lower().replace("_","-"):d.version for d in importlib.metadata.distributions()}))'],timeout=10,text=True))
             for line in Path(e['lock']).read_text().splitlines():
                 if '==' in line:

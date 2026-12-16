@@ -232,3 +232,19 @@ bounds and the distinction between saved captures and continuous event history.
 
 D5 adds [verified owner bundles and score projections](docs/bundles-and-score.md)
 through the existing export, canonical record and graph-history services.
+
+### Choosing an embedding deployment
+
+Keep the default in `AKOUSMATA_CLAP_CONFIG`. Set `AKOUSMATA_EMBEDDINGS_CONFIG` to
+a local JSON file with a `deployments` object mapping each distinct manifest ID
+to its absolute deployment file. IDs may differ from adapter names. Only use
+trusted, locally qualified bundles. Admission checks the pinned interpreter,
+runtime and artifacts. Never point the collection at user submissions.
+
+Read `GET /api/acoustic/status?catalog_only=true` with an optional `model_id`
+to inspect identities, restrictions, reservation limits and refusal reasons
+without opening the index or recovering interrupted jobs. Pass the exact ID in
+explicit operations. Omitting it preserves the default. The legacy `clap-local`
+alias still selects the default when no entry uses that name. A broken entry
+cannot fall through to another encoder. Vectors share a space only when the
+pinned model, revision, preprocessing, pooling, dimensions and metric agree.

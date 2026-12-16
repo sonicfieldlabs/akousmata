@@ -242,3 +242,21 @@ def test_mock_encoders_have_separate_spaces_and_modality_limits(adapter,width,te
     else:
         with pytest.raises(ValueError):
             runtime.encode([dict(text="fixture")])
+
+
+def test_capabilities_do_not_initialize_the_index_or_recover_jobs(tmp_path, monkeypatch):
+    from akousmata_app.server import model_ecology_capabilities
+    from akousmata_app.acoustic import service
+
+    monkeypatch.setenv("LISTENINGSTACK_RESOURCE_DIR", str(tmp_path / "leases"))
+    monkeypatch.setattr(service, "Index", lambda *args: pytest.fail("opened the acoustic index"))
+    monkeypatch.delenv("AKOUSMATA_CLAP_CONFIG", raising=False)
+    response = model_ecology_capabilities()
+    assert response["deployments"] == [] and not response["simulated"]
+    rows = response["default_encoder_options"]
+    assert len(rows) == 4 and not any(row["state"]["available"] for row in rows)
+    assert rows[0]["controls"]["operations"] == ["embed_audio", "embed_text"]
+    assert rows[1]["controls"]["operations"] == ["embed_audio"]
+    monkeypatch.setenv("AKOUSMATA_CLAP_CONFIG", "mock")
+    assert model_ecology_capabilities()["simulated"]
+    assert not (tmp_path / "leases").exists()
