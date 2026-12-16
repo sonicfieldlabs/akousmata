@@ -64,10 +64,10 @@ def instance(root, runtime):
 
 
 def service(model_id=None):
-    from .capabilities import alternate, collection, encoder, host_refusal
+    from .capabilities import alternate, collection, encoder, host_refusal, mock_encoder
 
     if model_id == "mock" or (model_id and model_id.startswith("mock:")):
-        runtime = encoder(model_id)
+        runtime = mock_encoder(model_id)
     elif model_id:
         entries = collection()
         if model_id in entries:

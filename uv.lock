@@ -46,7 +46,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.10.6"
+version = "0.10.7"
 source = { editable = "." }
 dependencies = [
     { name = "akouo-contract" },

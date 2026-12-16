@@ -260,3 +260,16 @@ def test_capabilities_do_not_initialize_the_index_or_recover_jobs(tmp_path, monk
     monkeypatch.setenv("AKOUSMATA_CLAP_CONFIG", "mock")
     assert model_ecology_capabilities()["simulated"]
     assert not (tmp_path / "leases").exists()
+
+
+def test_mock_selection_never_reads_deployment_paths(monkeypatch):
+    from akousmata_app.acoustic import api, capabilities
+
+    monkeypatch.setattr(capabilities, "signature", lambda path: pytest.fail("path lookup"))
+    monkeypatch.setattr(api, "instance", lambda root, runtime: runtime)
+    adapter = next(iter(capabilities.ENCODERS))
+    for name in ("mock", f"mock:{adapter}"):
+        assert api.service(name) is api.service(name)
+        assert api.service(name).name == name
+    with pytest.raises(ValueError):
+        api.service("mock:../invalid")

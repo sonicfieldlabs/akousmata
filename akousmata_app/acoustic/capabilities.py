@@ -59,13 +59,20 @@ def signature(config):
 
 
 @lru_cache(maxsize=12)
+def mock_encoder(identifier):
+    if identifier != "mock" and identifier not in {f"mock:{name}" for name in ENCODERS}:
+        raise ValueError("Unknown mock encoder")
+    return MockRuntime(identifier)
+
+
+@lru_cache(maxsize=12)
 def _encoder(config, version):
-    if config == "mock" or (config and config.startswith("mock:")):
-        return MockRuntime(config)
     return Runtime(config)
 
 
 def encoder(config):
+    if config == "mock" or (config and config.startswith("mock:")):
+        return mock_encoder(config)
     return _encoder(config, signature(config))
 
 
