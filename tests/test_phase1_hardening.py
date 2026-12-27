@@ -177,7 +177,14 @@ def test_bundle_import_atomic_rollback_and_19_handling(tmp_path, monkeypatch):
         assert dst.get(r2["akousma_id"]) is None
 
 
-def test_listen_again_preserves_location_and_audio_route(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario, expected", [
+    ("full", 200), ("no-raw", 200), ("bare", 502), ("summary", 502),
+    ("unknown-contract", 502), ("missing-id", 502), ("no-policy", 423),
+    ("withheld", 423), ("denied", 423), ("incognito", 423), ("wrong-source", 409),
+    ("forgotten", 409), ("revoked", 409), ("http-withheld", 423),
+    ("missing-authorization", 423), ("disabled", 423),
+])
+def test_listen_again_preserves_location_and_audio_route(tmp_path, monkeypatch, scenario, expected):
     monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path))
     store = open_store(tmp_path)
     try:
@@ -191,16 +198,50 @@ def test_listen_again_preserves_location_and_audio_route(tmp_path, monkeypatch):
         store.close()
 
     gateway = {
-        "contract": "oida/gateway/v0.5",
+        "contract": "oida/gateway/v0.6",
+        "retention_allowed": True,
         "perception_path": "oida_owned",
         "audio_route": {"kind": "music", "confidence": "high", "primary_ear": "musical-aesthetic-listening"},
         "listening_event": {
             "id": "evt_loc",
+            "source": {"type": "file"},
+            "listening_context": {},
+            "listening_provenance": {},
+            "listening_plan": {"resolved_preset": "music"},
+            "privacy_mode": "session",
+            "raw_audio_policy": "external_ref",
+            "segment": {"data_ref": {"sha256": digest}},
             "aggregate": {"title": "Guitar", "short_summary": "Acoustic guitar.", "detailed_summary": "Strummed chords."},
             "routes": [{"route_id": "music-listener"}],
         },
         "command_output": {"claim_summary": {}, "outputs": []},
     }
+
+    event = gateway["listening_event"]
+    if scenario == "bare":
+        gateway["listening_event"] = {"id": event["id"], "representation": "retained_reference"}
+    elif scenario == "summary":
+        gateway["response_mode"] = "summary"
+    elif scenario == "unknown-contract":
+        gateway["contract"] = "oida/gateway/v9.9"
+    elif scenario == "missing-id":
+        event.pop("id")
+    elif scenario == "withheld":
+        event["covenant"] = {"withheld": [{"rule": "do_not_retain", "subject": "memory"}]}
+    elif scenario == "denied":
+        gateway["outcome"] = "refused"
+    elif scenario == "incognito":
+        event["privacy_mode"] = "incognito"
+    elif scenario == "no-policy":
+        event.pop("raw_audio_policy")
+    elif scenario == "missing-authorization":
+        gateway.pop("retention_allowed")
+    elif scenario == "disabled":
+        gateway["retention_allowed"] = False
+    elif scenario == "no-raw":
+        event["raw_audio_policy"] = "not_stored"
+    elif scenario == "wrong-source":
+        event["segment"]["data_ref"]["sha256"] = "0" * 64
 
     class FakeResp:
         def __enter__(self):
@@ -210,13 +251,32 @@ def test_listen_again_preserves_location_and_audio_route(tmp_path, monkeypatch):
             return False
 
         def read(self, *_a):
+            if scenario == "http-withheld":
+                from urllib.error import HTTPError
+                raise HTTPError("http://test.invalid", 423, "withheld", {}, None)
+            if scenario in ("forgotten", "revoked"):
+                with open_store(tmp_path) as during:
+                    if scenario == "forgotten":
+                        during.forget(rec["akousma_id"])
+                    else:
+                        records.set_consent(during, rec["akousma_id"], "restricted")
             return json.dumps(gateway).encode("utf-8")
 
     client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
-    with patch("akousmata_app.server._owner_open", return_value=FakeResp()):
+    with patch("akousmata_app.server._owner_open", return_value=FakeResp()) as owner:
         resp = client.post(f"/api/records/{rec['akousma_id']}/listen-again", json={"preset": "music"})
-    assert resp.status_code == 200, resp.text
+    request = json.loads(owner.call_args.args[0].data)
+    assert request["response_mode"] == "full" and request["remember"] is False
+    assert request["expected_source_sha256"] == digest
+    assert resp.status_code == expected, resp.text
+    with open_store(tmp_path) as restarted:
+        revisions = [r for r in restarted.query(limit=50) if r["akousma_id"] != rec["akousma_id"]]
+        assert len(revisions) == int(expected == 200)
+    if expected != 200:
+        return
     body = resp.json()
+    assert ("uri" in body["record"]["audio"]) == (scenario == "full")
+    assert body["listening"]["payload"]["route_preset"] == "music"
     assert body["record"]["location"]["lat"] == pytest.approx(6.2442)
     assert body["record"]["location"]["lon"] == pytest.approx(-75.5812)
     assert body["listening"]["payload"]["audio_route"]["primary_ear"] == "musical-aesthetic-listening"

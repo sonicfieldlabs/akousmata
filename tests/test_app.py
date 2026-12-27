@@ -888,9 +888,14 @@ class NavigatorTests(unittest.TestCase):
         record = self._manual_with_audio()
         gateway = {
             "contract": "oida/gateway/v0.5",
+            "retention_allowed": True,
             "perception_path": "oida_owned",
             "listening_event": {
                 "id": "evt_fresh",
+                "source": {"type": "file"},
+                "privacy_mode": "session",
+                "raw_audio_policy": "external_ref",
+                "segment": {"data_ref": {"sha256": record["audio"]["content_hash"].removeprefix("sha256:")}},
                 "aggregate": {"title": "Fresh rain", "short_summary": "Rain and a distant bus.", "detailed_summary": "A new pass."},
                 "routes": [{"route_id": "field-listener"}],
                 "listening_provenance": {
