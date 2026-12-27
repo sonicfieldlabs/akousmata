@@ -135,7 +135,7 @@ def _bundle_digest(bundle):
 
 def _policy_digest(record, bundle):
     return _bundle_digest({'bundle': bundle, 'consent': record.get('provenance', {}).get('consent_status'),
-                           'covenant': record.get('auditum', {}).get('covenant'),
+                           'covenant': record.get('covenant'),
                            'native_policy': record.get('extensions', {}).get('oida.native-policy')})
 
 

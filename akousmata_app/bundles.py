@@ -13,6 +13,40 @@ from akousmata_app.exports import exportable, build_pack, claim_clock
 from akousmata_app.paths import store_root
 
 MAX_BYTES = 32 * 1024 * 1024
+_COVENANT_METADATA_KEYS = (
+    "id",
+    "name",
+    "version",
+    "contract",
+    "sha256",
+    "extends",
+    "rules_applied",
+    "withheld",
+    "commitments",
+    "note",
+)
+_WITHHELD_METADATA_KEYS = ("rule", "subject", "count")
+
+
+def _bundle_covenants(source):
+    """Extract top-level akousma covenant metadata without raw covenant prose."""
+    covenant = source.get("covenant")
+    if not isinstance(covenant, dict):
+        return []
+    metadata = {}
+    for key in _COVENANT_METADATA_KEYS:
+        if key not in covenant or covenant[key] is None:
+            continue
+        value = covenant[key]
+        if key == "withheld" and isinstance(value, list):
+            metadata[key] = [
+                {k: item[k] for k in _WITHHELD_METADATA_KEYS if k in item}
+                for item in value
+                if isinstance(item, dict)
+            ]
+        else:
+            metadata[key] = value
+    return [metadata] if metadata else []
 
 
 def encoded(value):
@@ -89,7 +123,7 @@ def export_bundle(store, ids, *, disclosure="private"):
                 evidence_class="generated"
                 if source.get("provenance", {}).get("source_type") == "generated"
                 else "unknown",
-                covenants=[source.get("auditum", {}).get("covenant", {})]
+                covenants=_bundle_covenants(source)
                 if disclosure == "private"
                 else [],
                 transforms=[]

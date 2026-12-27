@@ -167,3 +167,39 @@ def test_open_store_recovers_only_what_an_interrupted_publication_left(tmp_path,
     assert spectral_recovery_pending(tmp_path)
     open_store(tmp_path).close()
     assert len(calls) == 2
+
+
+def test_top_level_covenant_change_invalidates_derivative_grant(tmp_path):
+    import json
+    import time
+    from pathlib import Path
+    from akousma import AkousmataStore, covenant as build_covenant
+    from akousmata_app.derivatives import grant_derivatives, read_derivative
+
+    root = Path(__file__).parent / 'fixtures/earworm'
+    record = json.loads((root / 'evolution/research.json').read_text())
+    bundle = json.loads((root / 'spectral/bundle.json').read_text())
+    record['schema_version'] = '1.8.0'
+    bundle['record_ref'] = record['akousma_id']
+    payload = encoded(np.ones((2, 2), dtype=np.complex64))
+    metadata = retain_numeric(tmp_path, payload)
+    bundle['views'][0].update({k: v for k, v in metadata.items() if k != 'content_type'})
+    record['extensions']['oida.spectral'] = bundle
+    record['covenant'] = build_covenant('river-covenant/1', sha256_hex='b' * 64)
+
+    with AkousmataStore(tmp_path) as store:
+        store.put(record, supported_versions=['1.8.0'],
+                  resolve_object=lambda ref: metadata, resolve_representation=lambda ref: bundle)
+        grant_derivatives(store, record['akousma_id'], memory='record_audio',
+                          derivatives_permitted=True, expires_at=time.time() + 60)
+        assert read_derivative(store, record['akousma_id'], 'view:1') == payload
+        # Tightening the top-level covenant must invalidate the existing derivative grant.
+        record['covenant'] = build_covenant(
+            'river-covenant/2',
+            sha256_hex='c' * 64,
+            withheld=[{'rule': 'do_not_reveal', 'subject': 'spectral-detail', 'count': 1}],
+        )
+        store.put(record, supported_versions=['1.8.0'],
+                  resolve_object=lambda ref: metadata, resolve_representation=lambda ref: bundle)
+        with pytest.raises(ValueError, match='stale'):
+            read_derivative(store, record['akousma_id'], 'view:1')
