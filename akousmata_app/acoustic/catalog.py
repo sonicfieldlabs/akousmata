@@ -26,17 +26,25 @@ def content_hash(record):
 
 
 def allowed(record):
-    if (record.get("annotations") or {}).get("acoustic_excluded"):
+    if not isinstance(record, dict):
         return False
-    if (record.get("extensions") or {}).get("akousmata.acoustic", {}).get("excluded"):
+    annotations = record.get("annotations")
+    if isinstance(annotations, dict) and annotations.get("acoustic_excluded"):
         return False
+    extensions = record.get("extensions")
+    if isinstance(extensions, dict):
+        ac_ext = extensions.get("akousmata.acoustic")
+        if isinstance(ac_ext, dict) and ac_ext.get("excluded"):
+            return False
 
     def restricted(value):
         if isinstance(value, dict):
             for key, item in value.items():
-                if key == "privacy_mode" and item == "incognito":
+                if key == "privacy_mode" and (not isinstance(item, str) or item == "incognito"):
                     return True
-                if key == "raw_audio_policy" and item in {"not_stored", "withheld", "deleted"}:
+                if key == "raw_audio_policy" and (
+                    not isinstance(item, str) or item in {"not_stored", "withheld", "deleted"}
+                ):
                     return True
                 if (
                     key in {"consent", "consent_status", "permission"}

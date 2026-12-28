@@ -246,9 +246,41 @@ def _canonical_record_eligible(store, record: dict[str, Any]) -> bool:
     return True
 
 
+def _overlay_restricts_or_excludes(overlay: dict[str, Any]) -> bool:
+    if not isinstance(overlay, dict):
+        return True
+    if _is_private_scope(overlay):
+        return True
+    payload = overlay.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    if _is_private_scope(payload):
+        return True
+    if payload.get("key") == "acoustic_excluded" and payload.get("value"):
+        return True
+    curation = payload.get("curation") if isinstance(payload.get("curation"), dict) else {}
+    ann_patch = curation.get("annotations_patch") if isinstance(curation.get("annotations_patch"), dict) else {}
+    if ann_patch.get("acoustic_excluded"):
+        return True
+    if not acoustic_allowed({"annotations": ann_patch, "extensions": {}, "payload": payload}):
+        return True
+    return False
+
+
 def _archive_entry_eligible(store, entry: dict[str, Any], raw_bytes: bytes | None = None) -> bool:
+    """Require eligibility across ALL THREE simultaneously:
+    1. The verified archive snapshot itself (layers, governance/policy_ref, profile, disclosures),
+    2. Effective overlays (including archive-only exclusion/restriction overlays), AND
+    3. Any linked canonical record + store overlays.
+    """
     import auditum
-    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID, _extract_layers_and_disclosures
+    from akousma import fold_overlays
+    from akousma.auditum_bridge import (
+        AUDITUM_AKOUSMA_PROFILE_ID,
+        _decode_akousma,
+        _extract_layers_and_disclosures,
+        _extract_overlays_from_layers,
+    )
 
     gid = entry.get("genesis_id")
     if not isinstance(gid, str) or not gid or store.forgotten(gid) is not None:
@@ -261,53 +293,123 @@ def _archive_entry_eligible(store, entry: dict[str, Any], raw_bytes: bytes | Non
     if any(store.forgotten(uid) is not None for uid in logical_urn_ids if uid):
         return False
 
-    if entry.get("is_sfl_akousma") and isinstance(entry.get("akousma_id"), str) and entry["akousma_id"]:
-        aid = entry["akousma_id"]
-        if store.forgotten(aid) is not None:
+    # 1. Always inspect the verified archive snapshot itself (never bypass when a canonical record exists).
+    try:
+        container = auditum.load_container(raw_bytes) if raw_bytes is not None else store.verified_auditum(gid)[2]
+        report = auditum.verify_container(
+            container,
+            verify_signatures=False,
+            registry=store._auditum_tombstone_registry(),
+            approved_pruning=store._approved_cuts(),
+        )
+        if not report.ok:
             return False
-        linked = store.get(aid)
-        if linked is not None:
-            return _canonical_record_eligible(store, linked)
-        # Archive-only SFL snapshot: check the verified genesis profile directly.
-        try:
-            container = auditum.load_container(raw_bytes) if raw_bytes is not None else store.verified_auditum(gid)[2]
-            layers, _ = _extract_layers_and_disclosures(container)
-            genesis = layers.get(gid)
-            profile = (genesis.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID) if isinstance(genesis, dict) else None
-            if not isinstance(profile, dict) or not _record_snapshot_eligible(profile):
+        layers, disclosures = _extract_layers_and_disclosures(container)
+    except Exception:
+        return False
+
+    for layer in layers.values():
+        if not isinstance(layer, dict):
+            return False
+        lkind = layer.get("kind")
+        if lkind == "governance":
+            subtype = layer.get("subtype")
+            if subtype == "refusal":
                 return False
+            if subtype == "policy_ref":
+                rules = layer.get("rules_applied") or []
+                withheld = layer.get("withheld") or []
+                if (
+                    withheld
+                    or "no-untyped-prose" in rules
+                    or blocks_untyped_prose({"rules_applied": rules, "withheld": withheld})
+                ):
+                    return False
+        elif lkind == "encounter":
+            if _is_private_scope(layer):
+                return False
+        elif lkind == "annotation":
+            tags = layer.get("tags") or []
+            if isinstance(tags, list) and "acoustic_excluded" in tags:
+                return False
+
+    genesis = layers.get(gid)
+    profile = (
+        (genesis.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
+        if isinstance(genesis, dict)
+        else None
+    )
+    archive_overlays: list[dict[str, Any]] = []
+    if entry.get("is_sfl_akousma") or isinstance(profile, dict):
+        if not isinstance(profile, dict) or not _record_snapshot_eligible(profile):
+            return False
+        try:
+            decoded_base = _decode_akousma(container, verify_legacy_digest=False, apply_overlays=False)
         except Exception:
             return False
-    else:
-        for uid in logical_urn_ids:
-            if not uid:
-                continue
-            linked = store.get(uid)
-            if linked is not None and not _canonical_record_eligible(store, linked):
+        if not _record_snapshot_eligible(decoded_base):
+            return False
+        # 2. Check archive-embedded overlays (including archive-only exclusion/restriction overlays).
+        try:
+            archive_overlays = _extract_overlays_from_layers(layers, disclosures)
+        except Exception:
+            return False
+        if archive_overlays:
+            if any(_overlay_restricts_or_excludes(ov) for ov in archive_overlays):
                 return False
+            archive_eff = fold_overlays(decoded_base, archive_overlays)
+            if not _record_snapshot_eligible(archive_eff):
+                return False
+
+    # 3. Check ALL linked canonical records (+ store overlays + archive overlays combined).
+    linked_ids: set[str] = {uid for uid in logical_urn_ids if uid}
+    if isinstance(entry.get("akousma_id"), str) and entry["akousma_id"]:
+        linked_ids.add(entry["akousma_id"])
+    if isinstance(profile, dict) and isinstance(profile.get("akousma_id"), str) and profile["akousma_id"]:
+        linked_ids.add(profile["akousma_id"])
+
+    for rid in sorted(linked_ids):
+        if store.forgotten(rid) is not None:
+            return False
+        linked = store.get(rid)
+        if linked is not None:
+            if not _canonical_record_eligible(store, linked):
+                return False
+            if archive_overlays:
+                store_eff = effective_record(store, rid, base=linked) or linked
+                combined_eff = fold_overlays(store_eff, archive_overlays)
+                if not _record_snapshot_eligible(combined_eff):
+                    return False
     return True
 
 
-def _safe_public_label(value: Any, *, fallback: str, max_len: int = 256) -> str:
+def _safe_public_label(value: Any, *, fallback: str = "Untitled encounter", max_len: int = 256) -> str:
     from auditum.manifest import unsafe_text
 
     if isinstance(value, str):
         text = " ".join(value.split())
         if text and not unsafe_text(text) and not has_inline_audio_payload(text):
             return text[:max_len]
-    return fallback
+    if isinstance(fallback, str):
+        fb = " ".join(fallback.split())
+        if fb and not unsafe_text(fb) and not has_inline_audio_payload(fb):
+            return fb[:max_len]
+    return "Untitled encounter"
 
 
 def _safe_canonical_label(store, record: dict[str, Any]) -> str:
+    from auditum.manifest import unsafe_text
+
     aid = str(record.get("akousma_id") or "")
     eff = effective_record(store, aid, base=record) or record
-    fallback = f"Akousma {aid}" if aid else "Akousma record"
     for candidate in (eff.get("summary"), eff.get("subject")):
         if isinstance(candidate, str) and candidate.strip():
-            safe = _safe_public_label(candidate, fallback="")
-            if safe:
-                return safe
-    return fallback
+            text = " ".join(candidate.split())
+            if text and not unsafe_text(text) and not has_inline_audio_payload(text):
+                return text[:256]
+    if aid and not unsafe_text(aid) and not has_inline_audio_payload(aid):
+        return _safe_public_label(f"Akousma {aid}", fallback="Untitled encounter")
+    return "Untitled encounter"
 
 
 def _canonical_auditum_embeddings(record: dict[str, Any]) -> list[Any]:
@@ -434,7 +536,7 @@ def similar_auditum(store, genesis_id: str, *, limit: int = 10) -> list[dict[str
                     "akousma_id": entry.get("akousma_id") if entry.get("is_sfl_akousma") else None,
                     "subject": _safe_public_label(
                         entry.get("subject"),
-                        fallback=f"Auditum {cand_gid[:19]}",
+                        fallback=f"Auditum {cand_gid.removeprefix('sha256:')[:12]}",
                     ),
                     "score": round(max(0.0, min(1.0, cos)), 4),
                     "basis": [

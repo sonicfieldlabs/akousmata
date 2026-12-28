@@ -158,9 +158,11 @@ def _is_private_scope(obj: Any) -> bool:
 def _has_restricted_privacy_policy(value: Any) -> bool:
     if isinstance(value, dict):
         for key, item in value.items():
-            if key == "privacy_mode" and item == "incognito":
+            if key == "privacy_mode" and (not isinstance(item, str) or item == "incognito"):
                 return True
-            if key == "raw_audio_policy" and item in {"withheld", "deleted"}:
+            if key == "raw_audio_policy" and (
+                not isinstance(item, str) or item in {"withheld", "deleted"}
+            ):
                 return True
             if (
                 key in {"consent", "consent_status", "permission"}
@@ -252,33 +254,46 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
     import tempfile
     from pathlib import Path
     import auditum
-    from akousma.auditum_bridge import _normalize_rfc3339, akousma_to_auditum
+    from auditum.manifest import unsafe_text
+    from akousma.auditum_bridge import _normalize_rfc3339, akousma_to_auditum, has_inline_audio_payload
+
+    def _safe_logical_ids(raw_id: str, prefix: str) -> list[str] | None:
+        if not isinstance(raw_id, str) or not raw_id or unsafe_text(raw_id) or has_inline_audio_payload(raw_id):
+            return None
+        urn = f"{prefix}{raw_id}"
+        if unsafe_text(urn) or has_inline_audio_payload(urn):
+            return None
+        return [urn]
 
     members: list[dict[str, Any]] = []
 
     for akousma_id in constellation.get("akousma_ids") or []:
-        logical_urn = f"urn:sfl:akousma:{akousma_id}"
+        safe_member_lids = _safe_logical_ids(akousma_id, "urn:sfl:akousma:")
         if store.forgotten(akousma_id) is not None:
             placeholder_hex = hashlib.sha256(f"forgotten:{akousma_id}".encode("utf-8")).hexdigest()
-            members.append({
+            entry: dict[str, Any] = {
                 "genesis_id": f"sha256:{placeholder_hex}",
                 "status": "forgotten",
                 "absence_reason": "Memory has a forgetting receipt in the local store.",
-                "logical_ids": [logical_urn],
                 "role": "constellation_member",
-            })
+            }
+            if safe_member_lids is not None:
+                entry["logical_ids"] = safe_member_lids
+            members.append(entry)
             continue
 
         record = store.get(akousma_id)
         if record is None:
             placeholder_hex = hashlib.sha256(f"unavailable:{akousma_id}".encode("utf-8")).hexdigest()
-            members.append({
+            entry = {
                 "genesis_id": f"sha256:{placeholder_hex}",
                 "status": "unavailable",
                 "absence_reason": "Memory is not present in the local store.",
-                "logical_ids": [logical_urn],
                 "role": "constellation_member",
-            })
+            }
+            if safe_member_lids is not None:
+                entry["logical_ids"] = safe_member_lids
+            members.append(entry)
             continue
 
         if not _collection_member_eligible(store, record):
@@ -287,7 +302,6 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
                 "genesis_id": f"sha256:{placeholder_hex}",
                 "status": "withheld",
                 "absence_reason": "Memory is withheld under current disclosure or covenant policy.",
-                "logical_ids": [logical_urn],
                 "role": "constellation_member",
             })
             continue
@@ -317,7 +331,6 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
                     "genesis_id": f"sha256:{placeholder_hex}",
                     "status": "withheld",
                     "absence_reason": "Memory is withheld under current export policy.",
-                    "logical_ids": [logical_urn],
                     "role": "constellation_member",
                 })
                 continue
@@ -328,9 +341,10 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
             "genesis_id": gid,
             "status": "present",
             "head_ids": heads,
-            "logical_ids": [logical_urn],
             "role": "constellation_member",
         }
+        if safe_member_lids is not None:
+            m_entry["logical_ids"] = safe_member_lids
         dur = (record.get("audio") or {}).get("duration_seconds")
         if isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(float(dur)) and dur >= 0:
             m_entry["duration_ms"] = round(float(dur) * 1000.0, 3)
@@ -339,21 +353,29 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
     if not members:
         raise ValueError("Cannot export an empty constellation as auditum.collection/1")
 
+    cid = str(constellation["id"])
+    title_fallback = (
+        f"Constellation {cid}"[:512]
+        if not unsafe_text(cid) and not has_inline_audio_payload(cid)
+        else "Untitled constellation"
+    )
     safe_title = _sanitize_collection_text(
         constellation.get("name"),
         max_len=512,
-        fallback=f"Constellation {constellation['id']}"[:512],
+        fallback=title_fallback,
     )
     doc: dict[str, Any] = {
         "schema": "auditum.collection/1",
-        "collection_id": constellation["id"],
+        "collection_id": cid,
         "collection_kind": "constellation",
         "missing_member_policy": "surface_absence",
         "title": safe_title,
         "created_at": _normalize_rfc3339(constellation.get("created_at") or _now()),
-        "logical_ids": [f"urn:sfl:akousmata:constellation:{constellation['id']}"],
         "members": members,
     }
+    safe_con_lids = _safe_logical_ids(cid, "urn:sfl:akousmata:constellation:")
+    if safe_con_lids is not None:
+        doc["logical_ids"] = safe_con_lids
     safe_desc = _sanitize_collection_text(constellation.get("note"), max_len=4096, fallback=None)
     if safe_desc:
         doc["description"] = safe_desc

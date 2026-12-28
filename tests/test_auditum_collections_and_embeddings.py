@@ -411,13 +411,14 @@ def test_constellation_exports_auditum_collection_with_honest_absence(
     assert "head_ids" not in m_forgotten
     assert "duration_ms" not in m_forgotten
 
-    # 3. Restricted member -> withheld with opaque placeholder genesis_id, no heads/duration
+    # 3. Restricted member -> withheld with opaque placeholder genesis_id, no heads/duration/logical_ids
     m_withheld = col["members"][2]
     assert m_withheld["status"] == "withheld"
     assert m_withheld["genesis_id"] != real_restricted_gid
     assert "absence_reason" in m_withheld
     assert "head_ids" not in m_withheld
     assert "duration_ms" not in m_withheld
+    assert "logical_ids" not in m_withheld
 
     # 4. Missing member without forgetting receipt -> unavailable (NOT forgotten)
     m_unavailable = col["members"][3]
@@ -486,3 +487,208 @@ def test_auditum_similar_and_collection_routes_enforce_workspace_binding(
             # Authenticated with valid workspace binding -> 200
             ok = client.get(path, headers=valid)
             assert ok.status_code == 200, (path, ok.text)
+            # Conflicting repeated workspace headers (canonical and legacy) -> 409
+            dup_khipu = [
+                ("Authorization", f"Bearer {token}"),
+                ("X-Khipu-Workspace", "ws_auditum_binding_0001"),
+                ("X-Khipu-Workspace", "ws_conflicting_other"),
+                ("X-Khipu-Generation", "gen-auditum-1"),
+                ("X-Khipu-Binding", server._WORKSPACE_BINDING),
+            ]
+            assert client.get(path, headers=dup_khipu).status_code == 409
+            dup_centaur = [
+                ("Authorization", f"Bearer {token}"),
+                ("X-Centaur-Workspace", "ws_auditum_binding_0001"),
+                ("X-Centaur-Workspace", "ws_conflicting_other"),
+                ("X-Centaur-Generation", "gen-auditum-1"),
+                ("X-Centaur-Binding", server._WORKSPACE_BINDING),
+            ]
+            assert client.get(path, headers=dup_centaur).status_code == 409
+            dup_gen = [
+                ("Authorization", f"Bearer {token}"),
+                ("X-Khipu-Workspace", "ws_auditum_binding_0001"),
+                ("X-Khipu-Generation", "gen-auditum-1"),
+                ("X-Khipu-Generation", "gen-stale"),
+                ("X-Khipu-Binding", server._WORKSPACE_BINDING),
+            ]
+            assert client.get(path, headers=dup_gen).status_code == 409
+
+
+def test_similar_auditum_rejects_restrictive_snapshot_and_archive_only_exclusion_overlays(
+    tmp_path: Path,
+) -> None:
+    """Eligibility must require ALL THREE: snapshot itself, archive-only overlays, and canonical record."""
+    store = AkousmataStore(tmp_path / "store")
+    origin_path, origin_gid = _build_core_archive_with_embedding(tmp_path, "elig_origin", [0.8, 0.6, 0.0, 0.0])
+    store.put_auditum(origin_path)
+
+    # 1. Canonical record is eligible ("owned"), BUT an indexed snapshot for the same akousma_id
+    #    carries restricted consent / covenant / acoustic_excluded — must STILL be rejected!
+    canon_ok = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Eligible canonical record",
+        audio={"asset_id": "a_elig_1", "content_hash": "1" * 64, "duration_seconds": 1.0},
+        listening={"clap": {"payload": {"embedding": {"space": _SPACE, "vector": [0.8, 0.6, 0.0, 0.0]}}}},
+    )
+    canon_ok["provenance"]["consent_status"] = "owned"
+    rid_1 = store.put(canon_ok)
+
+    restricted_snap_rec = {
+        **canon_ok,
+        "provenance": {**canon_ok["provenance"], "consent_status": "restricted"},
+    }
+    snap_restricted = tmp_path / "snap_restricted.auditum"
+    akousma_to_auditum(restricted_snap_rec, output_path=snap_restricted, include_audio=False)
+    gid_restricted = store.put_auditum(snap_restricted)["genesis_id"]
+
+    # 2. Eligible canonical record + archive-only exclusion overlay (overlay lives ONLY in archive, not in store)
+    canon_ok2 = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Eligible canonical with archive exclusion overlay",
+        audio={"asset_id": "a_elig_2", "content_hash": "2" * 64, "duration_seconds": 1.0},
+        listening={"clap": {"payload": {"embedding": {"space": _SPACE, "vector": [0.8, 0.6, 0.0, 0.0]}}}},
+    )
+    canon_ok2["provenance"]["consent_status"] = "owned"
+    rid_2 = store.put(canon_ok2)
+
+    # Export from a separate temp store where the exclusion overlay exists, then import into `store`
+    src_store = AkousmataStore(tmp_path / "src_store")
+    src_store.put(canon_ok2)
+    src_store.append_overlay(
+        rid_2,
+        kind="annotation",
+        payload={"key": "acoustic_excluded", "value": True},
+    )
+    snap_excluded_ov = tmp_path / "snap_excluded_ov.auditum"
+    src_store.export_record_as_auditum(rid_2, output_path=snap_excluded_ov, include_audio=False)
+    src_store.close()
+    gid_excluded_ov = store.put_auditum(snap_excluded_ov)["genesis_id"]
+
+    # 3. Covenant-blocked snapshot linked to eligible canonical record
+    covenant_snap_rec = {
+        **canon_ok,
+        "covenant": {
+            "id": "cov-withhold",
+            "rules_applied": ["do_not_reveal:notes"],
+            "withheld": [{"rule": "do_not_reveal:notes", "subject": "notes"}],
+        },
+    }
+    snap_cov = tmp_path / "snap_cov.auditum"
+    akousma_to_auditum(covenant_snap_rec, output_path=snap_cov, include_audio=False)
+    gid_cov = store.put_auditum(snap_cov)["genesis_id"]
+
+    # None of the three restrictive snapshots may appear as candidates OR serve as origin
+    results = similar.similar_auditum(store, origin_gid, limit=20)
+    returned_gids = {r["genesis_id"] for r in results if r["genesis_id"]}
+    assert gid_restricted not in returned_gids
+    assert gid_excluded_ov not in returned_gids
+    assert gid_cov not in returned_gids
+
+    for bad_gid in (gid_restricted, gid_excluded_ov, gid_cov):
+        with pytest.raises(ValueError, match="not eligible"):
+            similar.similar_auditum(store, bad_gid)
+    store.close()
+
+
+def test_path_shaped_ids_scrubbed_and_malformed_raw_audio_policy_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Path-shaped IDs must never leak into similarity fallback labels or withheld logical_ids,
+    and list/dict raw_audio_policy must fail closed without TypeError."""
+    from akousmata_app.acoustic.catalog import allowed as acoustic_allowed
+
+    store_dir = tmp_path / "store"
+    monkeypatch.setenv("AKOUSMATA_PATH", str(store_dir))
+    store = AkousmataStore(store_dir)
+
+    origin_path, origin_gid = _build_core_archive_with_embedding(tmp_path, "path_id_origin", [0.8, 0.6, 0.0, 0.0])
+    store.put_auditum(origin_path)
+
+    # Schema-valid record with a path-shaped akousma_id and no summary
+    path_rec = new_akousma(
+        originating_app="oida",
+        origin="file",
+        audio={"asset_id": "a_path_id", "content_hash": "7" * 64, "duration_seconds": 1.0},
+        listening={"clap": {"payload": {"embedding": {"space": _SPACE, "vector": [0.8, 0.6, 0.0, 0.0]}}}},
+    )
+    path_rec["akousma_id"] = "/Users/alice/secret/encounter.wav"
+    path_rec["provenance"]["consent_status"] = "owned"
+    store.put(path_rec)
+
+    # Restricted record with a path-shaped akousma_id
+    withheld_path_rec = new_akousma(
+        originating_app="oida",
+        origin="file",
+        audio={"asset_id": "a_withheld_path", "content_hash": "8" * 64, "duration_seconds": 1.0},
+    )
+    withheld_path_rec["akousma_id"] = "/Users/alice/secret/withheld.wav"
+    withheld_path_rec["provenance"]["consent_status"] = "restricted"
+    store.put(withheld_path_rec)
+
+    # Record with non-string (list / dict) raw_audio_policy must fail closed without TypeError!
+    for bad_policy in (["withheld"], {"policy": "not_stored"}, 123, None):
+        bad_rec = new_akousma(
+            originating_app="oida",
+            origin="file",
+            audio={"asset_id": "a_bad_pol", "content_hash": "9" * 64, "duration_seconds": 1.0},
+            listening={
+                "clap": {
+                    "payload": {
+                        "raw_audio_policy": bad_policy,
+                        "embedding": {"space": _SPACE, "vector": [0.8, 0.6, 0.0, 0.0]},
+                    }
+                }
+            },
+        )
+        bad_rec["provenance"]["consent_status"] = "owned"
+        assert acoustic_allowed(bad_rec) is False
+        assert constellations._collection_record_snapshot_eligible(bad_rec) is False
+        store.put(bad_rec)
+
+    # Similarity fallback label MUST NOT leak the path-shaped akousma_id, and malformed policy records are excluded
+    sim = similar.similar_auditum(store, origin_gid, limit=20)
+    path_matches = [r for r in sim if r["akousma_id"] == "/Users/alice/secret/encounter.wav"]
+    assert len(path_matches) == 1
+    assert path_matches[0]["subject"] == "Untitled encounter"
+    assert not unsafe_text(path_matches[0]["subject"])
+    assert "/Users/alice/" not in path_matches[0]["subject"]
+    assert not any(r["akousma_id"] == "/Users/alice/secret/withheld.wav" for r in sim)
+    # Only path_rec should match among canonical records (all bad_policy records excluded cleanly without crash)
+    assert len([r for r in sim if r["kind"] == "akousma"]) == 1
+
+    # Constellation export omits logical_ids on withheld members and on path-shaped IDs,
+    # while keeping normal eligible members present with safe logical_ids.
+    normal_rec = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Clean eligible stop",
+        audio={"asset_id": "a_clean_stop", "content_hash": "a" * 64, "duration_seconds": 2.0},
+    )
+    normal_rec["provenance"]["consent_status"] = "owned"
+    normal_id = store.put(normal_rec)
+
+    con = constellations.create(
+        "Clean Walk",
+        "Safe note",
+        [
+            normal_id,
+            "/Users/alice/secret/encounter.wav",
+            "/Users/alice/secret/withheld.wav",
+            "/Users/alice/secret/missing.wav",
+        ],
+    )
+    col = constellations.export_auditum_collection(store, con)
+    auditum.validate_collection(col)
+    raw_col = json.dumps(col)
+    assert "/Users/alice/" not in raw_col
+    assert col["members"][0]["status"] == "present"
+    assert col["members"][0]["logical_ids"] == [f"urn:sfl:akousma:{normal_id}"]
+    assert col["members"][1]["status"] == "withheld"
+    assert "logical_ids" not in col["members"][1]
+    assert col["members"][2]["status"] == "withheld"
+    assert "logical_ids" not in col["members"][2]
+    assert col["members"][3]["status"] == "unavailable"
+    assert "logical_ids" not in col["members"][3]
+    store.close()

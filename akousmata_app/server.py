@@ -71,17 +71,23 @@ def _compat_env(canonical: str, *legacy: str) -> str | None:
     return current
 
 
+def _header_values(headers: Mapping[str, str], name: str) -> list[str]:
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return list(getlist(name))
+    value = headers.get(name)
+    return [] if value is None else [value]
+
+
 def _compat_header(headers: Mapping[str, str], canonical: str, *legacy: str) -> str | None:
-    current = headers.get(canonical)
-    source = canonical
-    for name in legacy:
-        former = headers.get(name)
-        if former is None:
-            continue
-        if current is None:
-            current, source = former, name
-        elif current != former:
-            raise ValueError(f"{source} conflicts with legacy {name}")
+    current: str | None = None
+    source: str | None = None
+    for name in (canonical, *legacy):
+        for value in _header_values(headers, name):
+            if current is None:
+                current, source = value, name
+            elif value != current:
+                raise ValueError(f"{source} conflicts with {name}")
     return current
 
 
