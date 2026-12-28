@@ -721,6 +721,9 @@ def resolve_audio_path(
             path = store.resolve_uri(uri, content_hash=content_hash)
         if path is None or not path.exists():
             return None
+        rid = record.get("akousma_id")
+        if rid and not store.canonical_media_allowed(rid, path.stem):
+            return None
         if store_only:
             try:
                 resolved = path.resolve()

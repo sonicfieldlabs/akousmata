@@ -274,7 +274,35 @@ def read_derivative(store, record_id, view_id):
 
 
 @_locked
+def forget_with_derivatives(store, forget, *args, **kwargs):
+    """Commit the receipt and derivative index changes in the same transaction."""
+    with store.write_transaction():
+        receipt = forget(*args, **kwargs)
+        if receipt is not None:
+            _reconcile_derivatives(store)
+        return receipt
+
+
+@_locked
 def reconcile_derivatives(store):
+    with store.write_transaction():
+        return _reconcile_derivatives(store)
+
+
+def _unlink_obsolete(store, ref, path):
+    # A later operation in the outer transaction may have reclaimed this object.
+    if store.conn.execute('SELECT 1 FROM akousmata_derivative_objects WHERE object_ref=?', (ref,)).fetchone():
+        return
+    if path.suffix == '.wav' and store.conn.execute(
+        """SELECT 1 FROM akousmata WHERE json_extract(record, '$.audio.uri')=?
+           AND json_type(record, '$.extensions."oida.spectral"') IS NULL""", (ref,)
+    ).fetchone():
+        return
+    if path.resolve() == path and not path.is_symlink():
+        path.unlink(missing_ok=True)
+
+
+def _reconcile_derivatives(store):
     """Remove expired/forgotten grant objects unless another live grant uses them.
 
     Unindexed objects are left for publication recovery; this function never
@@ -297,7 +325,7 @@ def reconcile_derivatives(store):
             obsolete.update(refs)
             continue
         current = {v.get('object_ref') for v in bundle['views'] if v['state'] == 'retained'}
-        current.add(record.get('audio', {}).get('uri'))
+        current.add((record.get('audio') or {}).get('uri'))
         live.update(refs & current)
         obsolete.update(refs - current)
         if needs_review:
@@ -307,20 +335,19 @@ def reconcile_derivatives(store):
     for row in store.conn.execute('SELECT akousma_id FROM akousmata').fetchall():
         record = store.get(row['akousma_id'])
         if 'oida.spectral' not in record.get('extensions', {}):
-            live.add(record.get('audio', {}).get('uri'))
+            live.add((record.get('audio') or {}).get('uri'))
     for ref in obsolete - live:
         name = ref.removeprefix('akousmata://objects/')
+        path = None
         if OBJECT_NAME.fullmatch(name):
             path = Path(store.root) / 'objects' / name
-            if not path.is_symlink():
-                path.unlink(missing_ok=True)
-                removed += 1
         elif re.fullmatch(r'[0-9a-f]{64}\.wav', name):
             path = Path(store.root) / 'objects' / name[:2] / name
-            if not path.is_symlink():
-                path.unlink(missing_ok=True)
+        if path is not None and not path.is_symlink():
+            store.conn.defer_after_commit(lambda ref=ref, path=path: _unlink_obsolete(store, ref, path))
+            if path.suffix == '.npy':
+                removed += 1
         store.conn.execute('DELETE FROM akousmata_derivative_objects WHERE object_ref=?', (ref,))
-    store.conn.commit()
     return {'removed_objects': removed, 'reauthorization_required': pending}
 
 
@@ -375,10 +402,10 @@ def recover_derivatives(store):
 
 @_locked
 def revoke_derivatives(store, record_id):
-    _tables(store)
-    store.conn.execute("UPDATE akousmata_derivative_grants SET state='revoked' WHERE record_id=?", (record_id,))
-    store.conn.commit()
-    return reconcile_derivatives.__wrapped__(store)
+    with store.write_transaction():
+        _tables(store)
+        store.conn.execute("UPDATE akousmata_derivative_grants SET state='revoked' WHERE record_id=?", (record_id,))
+        return _reconcile_derivatives(store)
 
 
 @_locked

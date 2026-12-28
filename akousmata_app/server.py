@@ -1780,6 +1780,7 @@ class AuditumExportBody(BaseModel):
     media_release_authority: str | None = Field(default=None, max_length=512)
     media_release_basis: str | None = Field(default=None, max_length=512)
     strip_audiences: list[str] | None = None
+    external_resolvers: list[str] | None = None
     authority: str | None = Field(default=None, max_length=512)
 
 
@@ -1840,6 +1841,7 @@ def auditum_export(body: AuditumExportBody) -> dict[str, Any]:
                 media_release_authority=body.media_release_authority,
                 media_release_basis=body.media_release_basis,
                 strip_audiences=body.strip_audiences,
+                external_resolvers=body.external_resolvers,
                 authority=body.authority,
             )
     except KeyError as exc:
@@ -1857,6 +1859,7 @@ async def auditum_import(
     request: Request,
     verify_signatures: bool | None = Query(default=None),
     import_akousma: bool | None = Query(default=None),
+    audience: str | None = Query(default=None, min_length=1, max_length=256),
 ) -> dict[str, Any]:
     import base64
     from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES, import_auditum
@@ -1874,7 +1877,7 @@ async def auditum_import(
             raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
 
     try:
-        for key in ("verify_signatures", "import_akousma"):
+        for key in ("verify_signatures", "import_akousma", "audience"):
             if len(request.query_params.getlist(key)) > 1:
                 raise ValueError(f"Duplicate {key} option")
         if content_type == "application/json" or not content_type:
@@ -1920,6 +1923,7 @@ async def auditum_import(
                 payload,
                 verify_signatures=verify_sigs,
                 import_akousma=do_import_akousma,
+                audience=audience,
             )
     except HTTPException:
         raise
@@ -1956,12 +1960,12 @@ def auditum_list(
 
 
 @app.get("/api/auditum/{genesis_id}")
-def auditum_detail(genesis_id: str) -> dict[str, Any]:
+def auditum_detail(genesis_id: str, audience: str | None = None) -> dict[str, Any]:
     from akousmata_app.auditum_io import inspect_auditum
 
     try:
         with open_store() as store:
-            found = inspect_auditum(store, genesis_id)
+            found = inspect_auditum(store, genesis_id, audience=audience)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if found is None:

@@ -22,6 +22,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import auditum
 from auditum.container import MARKDOWN_NAME, load_container
@@ -79,8 +80,9 @@ def _check_spectral_grant(store, record, media_sha):
     authorized_bundle(store, rid)
 
 
-def _playback_policy(store, summary, layers, digest, *, audience=None, now_utc=None):
+def _playback_policy(store, summary, layers, entry, *, audience=None, now_utc=None):
     from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+    digest = entry["sha256"]
     allowed, revoked = store.media_authorization(
         summary, layers, digest, audience=audience, evaluation_time=now_utc,
     )
@@ -89,6 +91,13 @@ def _playback_policy(store, summary, layers, digest, *, audience=None, now_utc=N
         return False, reason, [], revoked
     genesis = layers.get(summary["genesis_id"], {})
     profile = (genesis.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID) or {}
+    if summary["is_sfl_akousma"]:
+        meta = profile.get("audio_meta") if isinstance(profile, dict) else None
+        if not isinstance(meta, dict) or meta.get("media_ref_id") != entry.get("id"):
+            return False, "Media is not designated by the Akousma profile", [], revoked
+        declared = meta.get("content_hash")
+        if declared is not None and (not isinstance(declared, str) or declared.removeprefix("sha256:") != digest):
+            return False, "Designated media digest mismatch", [], revoked
     try:
         _check_spectral_grant(store, profile, digest)
         linked = {summary.get("akousma_id"), *(value.removeprefix("urn:sfl:akousma:")
@@ -112,6 +121,7 @@ def export_auditum(
     media_release_authority: str | None = None,
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
+    external_resolvers: list[str] | None = None,
     authority: str | None = None,
     local_only: bool | None = None,
 ) -> dict[str, Any]:
@@ -131,10 +141,19 @@ def export_auditum(
     allowed, reason = exportable(record)
     if not allowed:
         raise ValueError(f"Export refused by current policy: {reason}")
+    audio = record.get("audio") or {}
+    if projection == "thin" and not external_resolvers:
+        raise ValueError("Thin export requires approved external resolvers")
+    if (include_audio and projection != "absent") or projection == "thin":
+        digest = audio.get("content_hash") or Path(audio.get("uri") or "").stem
+        if digest and store.media_revoked(akousma_id, digest, audience=media_release_audience, for_export=True):
+            raise ValueError("Media release revoked for this export destination")
+        if digest and not store.canonical_media_allowed(akousma_id, digest, audience=media_release_audience):
+            raise ValueError("No current host-approved media release for this audience")
     has_audio = include_audio and _has_resolvable_audio(store, record)
 
     # Enforce spectral retention before embedding audio bytes.
-    if include_audio and has_audio and "oida.spectral" in (record.get("extensions") or {}):
+    if (has_audio or projection == "thin") and "oida.spectral" in (record.get("extensions") or {}):
         from akousmata_app.derivatives import authorized_bundle
 
         try:
@@ -168,6 +187,7 @@ def export_auditum(
         "media_release_authority": media_release_authority,
         "media_release_basis": media_release_basis,
         "strip_audiences": strip_audiences,
+        "external_resolvers": external_resolvers,
         "authority": authority,
     }
 
@@ -229,6 +249,7 @@ def import_auditum(
     *,
     verify_signatures: bool = False,
     import_akousma: bool = False,
+    audience: str | None = None,
 ) -> dict[str, Any]:
     """Verify and ingest any ``.auditum`` archive (SFL profile OR external Tier 0).
 
@@ -248,6 +269,7 @@ def import_auditum(
     try:
         stored = store.put_auditum(
             raw, verify_signatures=verify_signatures, import_akousma=import_akousma, media_policy=media_policy,
+            audience=audience,
         )
     except ValueError as exc:
         if "forgotten akousma" in str(exc):
@@ -310,7 +332,7 @@ def resolve_auditum_media(
 
     media_sha = media_entry["sha256"]
     allowed, denial_reason, active_audiences, revoked_audiences = _playback_policy(
-        store, summary, layers, media_sha, audience=audience, now_utc=now_utc,
+        store, summary, layers, media_entry, audience=audience, now_utc=now_utc,
     )
     if not allowed:
         raise PermissionError(denial_reason or "Media playback refused by release policy")
@@ -367,7 +389,7 @@ def list_auditums(
     }
 
 
-def inspect_auditum(store, genesis_id: str) -> dict[str, Any] | None:
+def inspect_auditum(store, genesis_id: str, *, audience: str | None = None) -> dict[str, Any] | None:
     """Inspect a stored ``.auditum`` archive: manifest, profiles, layers, disclosures, media."""
     if not _GENESIS_ID_RE.match(genesis_id):
         raise ValueError(f"Invalid genesis_id: {genesis_id!r}")
@@ -419,7 +441,7 @@ def inspect_auditum(store, genesis_id: str) -> dict[str, Any] | None:
         revoked_audiences: list[str] = []
         if entry.get("status") == "embedded" and isinstance(entry.get("sha256"), str):
             playable, denial_reason, active_audiences, revoked_audiences = _playback_policy(
-                store, summary, layers, entry["sha256"]
+                store, summary, layers, entry, audience=audience
             )
         elif entry.get("status") == "ephemeral_local":
             denial_reason = "ephemeral_local media is never served or exported"
@@ -432,6 +454,8 @@ def inspect_auditum(store, genesis_id: str) -> dict[str, Any] | None:
             item["playback_denial"] = denial_reason
         if playable and isinstance(mid, str):
             item["media_url"] = f"/api/auditum/{genesis_id}/media/{mid}"
+            if audience is not None:
+                item["media_url"] += "?" + urlencode({"audience": audience})
         media_views.append(item)
 
     markdown = None

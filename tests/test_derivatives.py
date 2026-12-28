@@ -245,6 +245,44 @@ def _retained_pair(store, *, legacy=True, with_covenant=True):
     return record, store.resolve_uri(uri), store.objects_dir / (meta["sha256"] + ".npy")
 
 
+def test_open_store_forget_preserves_outer_rollback_and_defers_all_unlinks(tmp_path):
+    from akousmata_app.paths import open_store
+
+    with open_store(tmp_path) as store:
+        record, wav, npy = _retained_pair(store, legacy=False)
+        rid = record["akousma_id"]
+        packed = store.export_record_as_auditum(rid)
+        summary = store.put_auditum(packed)
+        gid = summary["genesis_id"]
+        archive = store.root / summary["archive_path"]
+        files = {path: path.read_bytes() for path in (archive, wav, npy)}
+        before = store.change_sequence()
+
+        for finish in ("rollback", "savepoint", "commit"):
+            store.conn.execute("BEGIN")
+            store.conn.execute("SAVEPOINT outer_scope")
+            assert store.forget(rid, delete_audio=True)
+            assert store.conn.in_transaction
+            assert store.get(rid) is None and store.get_auditum(gid) is None
+            assert {path: path.read_bytes() for path in files} == files
+            if finish == "commit":
+                store.conn.commit()
+                assert all(not path.exists() for path in files)
+                assert len(store.forgetting_receipts(rid)) == 1
+                break
+            if finish == "savepoint":
+                store.conn.execute("ROLLBACK TO outer_scope")
+                store.conn.commit()
+            else:
+                store.conn.rollback()
+            assert store.change_sequence() == before
+            assert store.get(rid) == record
+            assert store.read_auditum_bytes(gid) == packed
+            assert not store.forgetting_receipts(rid)
+            assert derivatives.read_derivative(store, rid, "view:1") == files[npy]
+            assert {path: path.read_bytes() for path in files} == files
+
+
 def test_legacy_grant_survives_watcher_without_conferring_access(tmp_path, monkeypatch):
     monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path))
     monkeypatch.setattr(watcher, "_STATE", watcher.status())
