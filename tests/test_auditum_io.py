@@ -31,6 +31,15 @@ from akousmata_app.paths import open_store
 VECTORS_DIR = Path(__file__).resolve().parents[2] / "auditum-record" / "conformance" / "vectors"
 
 
+# One silent 48 kHz Opus frame in a streaming WebM container.
+_WEBM = base64.b64decode(
+    "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH/////////FUmpZpUq17GDD0"
+    "JATYCETGF2ZldBhExhdmYWVK5r7a4BAAAAAAAAZNeBAXPFiAAAAAAAAAABnIEAIrWcg3VuZIiBAIaG"
+    "QV9PUFVTVqqDYy6gVruEBMS0AIOBAiPjg4QBMS0A4ZGfgQG1iEDncAAAAAAAYmSBEGOik09wdXNIZW"
+    "FkAQE4AYC7AAAAAAAfQ7Z1oeeBAKOHgQAAgPj//qCToYeBABUA+P/+m4EIdaKEALmmCw=="
+)
+
+
 def _make_wav_bytes(num_frames: int = 1600, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
@@ -462,22 +471,35 @@ class AuditumIOTests(unittest.TestCase):
             self.assertNotIn(b"0.771931", content)
 
     def test_no_inline_audio_on_metadata_exports_before_or_after_withdrawal(self):
-        root = Path(self.tmp.name)
         wav = _make_wav_bytes(384)
         self.assertEqual(len(wav), 812)
-        encoded = base64.b64encode(wav).decode()
-        digest = hashlib.sha256(wav).hexdigest()
+        self._check_metadata_export(wav, "wav", {"wav_base64": base64.b64encode(wav).decode()})
+
+    def test_webm_and_unlabelled_attachments_excluded_before_and_after_withdrawal(self):
+        self._check_metadata_export(_WEBM, "webm", {
+            "webm_base64": base64.b64encode(_WEBM).decode(),
+            "m4a_base64": base64.b64encode(b"\x00\x00\x00\x18ftypM4A " + bytes(12)).decode(),
+            "aiff_base64": base64.b64encode(b"FORM\x00\x00\x00\x10AIFFCOMM" + bytes(8)).decode(),
+            "caf_base64": base64.b64encode(b"caff\x00\x01\x00\x00desc" + bytes(12)).decode(),
+            "ogg_base64": base64.b64encode(b"OggS\x00\x02" + bytes(20)).decode(),
+            "attachment": base64.urlsafe_b64encode(_WEBM).decode().rstrip("="),
+        })
+
+    def _check_metadata_export(self, media, ext, copies):
+        root = Path(self.tmp.name)
+        encoded = base64.b64encode(media).decode()
+        digest = hashlib.sha256(media).hexdigest()
         destination = "recipient"
         with open_store() as host:
             record = akousma.new_akousma(
-                audio={"asset_id": "capture", "content_hash": digest, "uri": host.put_audio(wav)},
+                audio={"asset_id": "capture", "content_hash": digest, "uri": host.put_audio(media, ext=ext)},
                 originating_app="oida")
             record["created_at"] = "2020-01-01T00:00:00Z"
             record["provenance"]["consent_status"] = "owned"
-            record["extensions"]["capture"] = {"wav_base64": encoded, "audio_base64": encoded}
+            record["extensions"]["capture"] = {**copies, "audio_base64": encoded}
             record["audio_base64"] = encoded
             rid = host.put(record)
-            host.append_overlay(rid, kind="annotation", payload={"clip": "data:audio/wav;base64," + encoded})
+            host.append_overlay(rid, kind="annotation", payload={"clip": f"data:audio/{ext};base64,{encoded}"})
             grant = export_auditum(host, rid, media_release_audience=destination, media_release_authority="owner")
         grant_path = root / "audio-grant.auditum"
         grant_path.write_bytes(grant["archive_bytes"])
@@ -501,9 +523,12 @@ class AuditumIOTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 path = root / "metadata.auditum"
                 path.write_bytes(base64.b64decode(response.json()["archive_base64"]))
-                contents = b"".join(auditum.load_container(path).payloads.values())
-                self.assertNotIn(encoded.encode(), contents)
-                self.assertNotIn(wav, contents)
+                container = auditum.load_container(path)
+                self.assertFalse(any(m["status"] == "embedded" for m in container.manifest["media"]))
+                contents = b"".join(container.payloads.values())
+                self.assertNotIn(media, contents)
+                for name, value in copies.items():
+                    self.assertNotIn(value.encode(), contents, (name, projection, revoked))
 
     def test_redacted_handoff_retains_overlay_after_private_locator_quarantine(self):
         from akousmata_app import records
