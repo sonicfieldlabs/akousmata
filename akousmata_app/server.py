@@ -617,13 +617,16 @@ def patch_record(akousma_id: str, body: RecordPatch) -> dict[str, Any]:
     store = _store()
     try:
         try:
-            record = records.update_record(store, akousma_id, patch)
+            record, overlay = records.update_record_with_overlay(store, akousma_id, patch)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         wiki.ingest(store, akousma_id)
-        return {"record": record, "operation": "library_curation"}
+        out: dict[str, Any] = {"record": record, "operation": "library_curation"}
+        if overlay is not None:
+            out["overlay_id"] = overlay["overlay_id"]
+        return out
     finally:
         store.close()
 
@@ -633,7 +636,7 @@ def add_relation(akousma_id: str, body: RelationBody) -> dict[str, Any]:
     store = _store()
     try:
         try:
-            record = records.add_relation(
+            record, overlay = records.add_relation_with_overlay(
                 store,
                 akousma_id,
                 body.type,
@@ -649,7 +652,10 @@ def add_relation(akousma_id: str, body: RelationBody) -> dict[str, Any]:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         wiki.ingest(store, akousma_id)
-        return {"record": record}
+        out: dict[str, Any] = {"record": record}
+        if overlay is not None:
+            out["overlay_id"] = overlay["overlay_id"]
+        return out
     finally:
         store.close()
 
@@ -659,11 +665,14 @@ def delete_relation(akousma_id: str, type: str, target_akousma_id: str) -> dict[
     store = _store()
     try:
         try:
-            record = records.remove_relation(store, akousma_id, type, target_akousma_id)
+            record, overlay = records.remove_relation_with_overlay(store, akousma_id, type, target_akousma_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         wiki.ingest(store, akousma_id)
-        return {"record": record}
+        out: dict[str, Any] = {"record": record}
+        if overlay is not None:
+            out["overlay_id"] = overlay["overlay_id"]
+        return out
     finally:
         store.close()
 
@@ -1747,6 +1756,245 @@ def bundle_import(body: dict[str, Any]):
             return import_bundle(store, data, supported_contracts=body["supported_contracts"])
     except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class AuditumExportBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    akousma_id: str = Field(min_length=1, max_length=256)
+    projection: str = Field(default="full", max_length=32)
+    include_audio: bool | None = None
+    media_release_audience: str | None = Field(default=None, max_length=256)
+    media_release_authority: str | None = Field(default=None, max_length=512)
+    media_release_basis: str | None = Field(default=None, max_length=512)
+    strip_audiences: list[str] | None = None
+    authority: str | None = Field(default=None, max_length=512)
+
+
+def _parse_byte_range(header_value: str, total_size: int) -> tuple[int, int] | None:
+    """Parse a single RFC 9110 bytes Range header into inclusive (start, end)."""
+    if total_size <= 0:
+        return None
+    raw = header_value.strip()
+    if not raw.lower().startswith("bytes="):
+        return None
+    spec = raw[6:].strip()
+    if "," in spec or "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total_size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total_size or end < start:
+        return None
+    return start, min(end, total_size - 1)
+
+
+def _iter_file_slice(path: Path, offset: int, length: int, chunk_size: int = 65536):
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+@app.post("/api/auditum/export")
+def auditum_export(body: AuditumExportBody) -> dict[str, Any]:
+    import base64
+    from akousmata_app.auditum_io import export_auditum
+
+    include_audio = (
+        body.include_audio
+        if body.include_audio is not None
+        else (body.projection == "full")
+    )
+    try:
+        with open_store() as store:
+            result = export_auditum(
+                store,
+                body.akousma_id,
+                projection=body.projection,
+                include_audio=include_audio,
+                media_release_audience=body.media_release_audience,
+                media_release_authority=body.media_release_authority,
+                media_release_basis=body.media_release_basis,
+                strip_audiences=body.strip_audiences,
+                authority=body.authority,
+            )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raw_bytes = result.pop("archive_bytes", b"")
+    result["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+    return result
+
+
+@app.post("/api/auditum/import")
+async def auditum_import(
+    request: Request,
+    verify_signatures: bool = Query(default=False),
+    import_akousma: bool = Query(default=False),
+) -> dict[str, Any]:
+    import base64
+    from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES, import_auditum
+
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    raw_body = bytearray()
+    max_wire = (
+        MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4096
+        if content_type == "application/json"
+        else MAX_AUDITUM_IMPORT_BYTES
+    )
+    async for chunk in request.stream():
+        raw_body.extend(chunk)
+        if len(raw_body) > max_wire:
+            raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+
+    try:
+        if content_type == "application/json" or not content_type:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("archive_base64"), str):
+                raise ValueError("Expected JSON object carrying archive_base64")
+            unknown_keys = set(parsed) - {"archive_base64", "verify_signatures", "import_akousma"}
+            if unknown_keys:
+                raise ValueError(f"Unsupported fields: {', '.join(sorted(unknown_keys))}")
+            b64 = parsed["archive_base64"]
+            if len(b64) > MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4:
+                raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+            payload = base64.b64decode(b64, validate=True)
+            verify_sigs = bool(parsed.get("verify_signatures", verify_signatures))
+            do_import_akousma = bool(parsed.get("import_akousma", import_akousma))
+        elif content_type in ("application/vnd.auditum+zip", "application/octet-stream"):
+            payload = bytes(raw_body)
+            verify_sigs = verify_signatures
+            do_import_akousma = import_akousma
+        else:
+            raise ValueError(f"Unsupported Content-Type for Auditum import: {content_type}")
+
+        with open_store() as store:
+            return import_auditum(
+                store,
+                payload,
+                verify_signatures=verify_sigs,
+                import_akousma=do_import_akousma,
+            )
+    except HTTPException:
+        raise
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/auditum")
+def auditum_list(
+    profile: str | None = None,
+    projection: str | None = None,
+    is_sfl_akousma: bool | None = None,
+    akousma_id: str | None = None,
+    limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    from akousmata_app.auditum_io import list_auditums
+
+    try:
+        with open_store() as store:
+            return list_auditums(
+                store,
+                profile=profile,
+                projection=projection,
+                is_sfl_akousma=is_sfl_akousma,
+                akousma_id=akousma_id,
+                limit=limit,
+                offset=offset,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/auditum/{genesis_id}")
+def auditum_detail(genesis_id: str) -> dict[str, Any]:
+    from akousmata_app.auditum_io import inspect_auditum
+
+    try:
+        with open_store() as store:
+            found = inspect_auditum(store, genesis_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"auditum not found: {genesis_id}")
+    return found
+
+
+@app.get("/api/auditum/{genesis_id}/media/{media_id}")
+def auditum_media(
+    genesis_id: str,
+    media_id: str,
+    request: Request,
+    audience: str | None = None,
+):
+    from akousmata_app.auditum_io import resolve_auditum_media
+
+    try:
+        with open_store() as store:
+            resolved = resolve_auditum_media(store, genesis_id, media_id, audience=audience)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    total = resolved["byte_length"]
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "ETag": f'"sha256:{resolved["sha256"]}"',
+        "X-Auditum-Media-Aligned-64": "true" if resolved["aligned_64"] else "false",
+    }
+    range_header = request.headers.get("range")
+    if range_header:
+        parsed_range = _parse_byte_range(range_header, total)
+        if parsed_range is None:
+            return Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": f"bytes */{total}"},
+            )
+        start, end = parsed_range
+        length = end - start + 1
+        return StreamingResponse(
+            _iter_file_slice(resolved["archive_path"], resolved["data_start"] + start, length),
+            status_code=206,
+            media_type=resolved["mime"],
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(length),
+            },
+        )
+
+    return StreamingResponse(
+        _iter_file_slice(resolved["archive_path"], resolved["data_start"], total),
+        status_code=200,
+        media_type=resolved["mime"],
+        headers={
+            **base_headers,
+            "Content-Length": str(total),
+        },
+    )
 
 
 @app.post("/api/score")

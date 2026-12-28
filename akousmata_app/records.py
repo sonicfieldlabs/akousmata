@@ -12,6 +12,7 @@ import json
 import sqlite3
 import time
 import wave
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -164,6 +165,245 @@ def revision_lifecycle(store, akousma_id: str) -> dict[str, Any]:
     return state
 
 
+def _topo_sort_overlays(overlays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order overlays in causal DAG order (parent_overlay_ids), breaking ties by (created_at, overlay_id)."""
+    if len(overlays) <= 1:
+        return list(overlays)
+    by_id = {ov["overlay_id"]: ov for ov in overlays}
+    children: dict[str, list[str]] = {oid: [] for oid in by_id}
+    indegree: dict[str, int] = {oid: 0 for oid in by_id}
+    for oid, ov in by_id.items():
+        for pid in ov.get("parent_overlay_ids") or []:
+            if pid in by_id and pid != oid:
+                children[pid].append(oid)
+                indegree[oid] += 1
+    ready = sorted(
+        (oid for oid, deg in indegree.items() if deg == 0),
+        key=lambda oid: (str(by_id[oid].get("created_at") or ""), oid),
+    )
+    ordered: list[dict[str, Any]] = []
+    while ready:
+        oid = ready.pop(0)
+        ordered.append(by_id[oid])
+        for cid in children[oid]:
+            indegree[cid] -= 1
+            if indegree[cid] == 0:
+                ready.append(cid)
+                ready.sort(key=lambda item_id: (str(by_id[item_id].get("created_at") or ""), item_id))
+    if len(ordered) < len(overlays):
+        seen = {ov["overlay_id"] for ov in ordered}
+        ordered.extend(
+            sorted(
+                (ov for ov in overlays if ov["overlay_id"] not in seen),
+                key=lambda ov: (str(ov.get("created_at") or ""), ov["overlay_id"]),
+            )
+        )
+    return ordered
+
+
+def _fold_overlays_on_base(
+    canonical_base: dict[str, Any],
+    overlays: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Fold append-only overlays (standard akousma + Akousmata curation) in causal DAG order.
+
+    Never mutates ``canonical_base``; operates strictly on a deep copy.
+    """
+    record = deepcopy(canonical_base)
+    if not overlays:
+        return record
+
+    for overlay in _topo_sort_overlays(overlays):
+        kind = overlay.get("kind")
+        payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
+        curation = payload.get("akousmata_curation")
+        if isinstance(curation, dict):
+            if "tags_set" in curation and isinstance(curation["tags_set"], list):
+                record["tags"] = list(curation["tags_set"])
+            if "summary_set" in curation and isinstance(curation["summary_set"], str):
+                record["summary"] = curation["summary_set"]
+            elif curation.get("summary_cleared") is True:
+                record.pop("summary", None)
+            if isinstance(curation.get("annotations_patch"), dict):
+                record.setdefault("annotations", {}).update(deepcopy(curation["annotations_patch"]))
+            if curation.get("location_cleared") is True:
+                record.pop("location", None)
+            elif isinstance(curation.get("location_set"), dict):
+                record["location"] = deepcopy(curation["location_set"])
+            edited_at = curation.get("edited_at")
+            if isinstance(edited_at, str) and edited_at:
+                app_ext = record.setdefault("extensions", {}).setdefault("akousmata.app", {})
+                app_ext["edited_at"] = edited_at
+                app_ext["curation_edited_at"] = edited_at
+            rem = curation.get("relation_remove")
+            if isinstance(rem, dict):
+                rtype = rem.get("type")
+                rtgt = rem.get("target_akousma_id")
+                existing_rels = list((record.get("lineage") or {}).get("relations") or [])
+                kept = [
+                    r
+                    for r in existing_rels
+                    if not (r.get("type") == rtype and r.get("target_akousma_id") == rtgt)
+                ]
+                if kept:
+                    record.setdefault("lineage", {"parent_akousma_ids": []})["relations"] = kept
+                elif isinstance(record.get("lineage"), dict):
+                    record["lineage"].pop("relations", None)
+            continue
+
+        if kind == "summary_rename":
+            if "summary" in payload:
+                record["summary"] = payload["summary"]
+            if isinstance(payload.get("tags"), list):
+                tags = list(record.get("tags") or [])
+                for t in payload["tags"]:
+                    if t not in tags:
+                        tags.append(t)
+                record["tags"] = tags
+        elif kind == "evaluation":
+            exts = record.setdefault("extensions", {})
+            if isinstance(payload.get("namespace"), str) and "value" in payload:
+                exts[payload["namespace"]] = deepcopy(payload["value"])
+            else:
+                eval_block = dict(exts.get("algophony.eval") or {}) if isinstance(exts.get("algophony.eval"), dict) else {}
+                eval_block.update(deepcopy(payload))
+                exts["algophony.eval"] = eval_block
+        elif kind == "relation":
+            lineage = record.setdefault("lineage", {"parent_akousma_ids": []})
+            existing_rels = list(lineage.get("relations") or [])
+            candidates: list[dict[str, Any]] = []
+            if isinstance(payload.get("relations"), list):
+                candidates.extend(r for r in payload["relations"] if isinstance(r, dict))
+            elif isinstance(payload.get("relation"), dict):
+                candidates.append(payload["relation"])
+            elif "type" in payload and "target_akousma_id" in payload:
+                candidates.append(payload)
+            for rel in candidates:
+                if rel not in existing_rels:
+                    existing_rels.append(deepcopy(rel))
+            lineage["relations"] = existing_rels
+        elif kind == "annotation":
+            ann = record.setdefault("annotations", {})
+            if isinstance(payload.get("key"), str) and "value" in payload:
+                ann[payload["key"]] = deepcopy(payload["value"])
+            else:
+                for k, v in payload.items():
+                    if k == "tags" and isinstance(v, list):
+                        tags = list(record.get("tags") or [])
+                        for t in v:
+                            if t not in tags:
+                                tags.append(t)
+                        record["tags"] = tags
+                    else:
+                        ann[k] = deepcopy(v)
+        elif kind == "lineage_attestation":
+            exts = record.setdefault("extensions", {})
+            att_list = list(exts.get("lineage_attestations") or []) if isinstance(exts.get("lineage_attestations"), list) else []
+            att_entry = deepcopy(payload)
+            att_entry.setdefault("overlay_id", overlay["overlay_id"])
+            att_entry.setdefault("supersedes_owner_record", False)
+            att_list.append(att_entry)
+            exts["lineage_attestations"] = att_list
+        elif kind == "relisten":
+            exts = record.setdefault("extensions", {})
+            rel_list = list(exts.get("relisten_overlays") or []) if isinstance(exts.get("relisten_overlays"), list) else []
+            rel_list.append({
+                "overlay_id": overlay["overlay_id"],
+                "created_at": overlay["created_at"],
+                "actor": overlay["actor"],
+                "payload": deepcopy(payload),
+            })
+            exts["relisten_overlays"] = rel_list
+            ns = payload.get("namespace")
+            entry = payload.get("entry")
+            if isinstance(ns, str) and isinstance(entry, dict):
+                listening = record.setdefault("listening", {})
+                if ns not in listening:
+                    listening[ns] = deepcopy(entry)
+
+    return record
+
+
+def effective_record(
+    store,
+    akousma_id: str,
+    *,
+    base: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return the non-destructive effective view for ``akousma_id`` (canonical + overlays)."""
+    canonical = base if base is not None else store.get(akousma_id)
+    if canonical is None:
+        return None
+    if hasattr(store, "list_overlays"):
+        overlays = store.list_overlays(akousma_id)
+        if overlays:
+            return _fold_overlays_on_base(canonical, overlays)
+    if hasattr(store, "effective_record"):
+        return store.effective_record(akousma_id)
+    return deepcopy(canonical)
+
+
+def _overlay_target_ids(store) -> list[str]:
+    if not hasattr(store, "list_overlays"):
+        return []
+    try:
+        rows = store.conn.execute(
+            "SELECT DISTINCT target_akousma_id FROM record_overlays"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [row["target_akousma_id"] for row in rows]
+
+
+def _effective_related(store, akousma_id: str) -> list[dict[str, Any]]:
+    """Combine base indexed relations with Rule 7 relation overlays (outgoing & incoming)."""
+    base_related = list(store.related(akousma_id)) if hasattr(store, "related") else []
+    if not hasattr(store, "list_overlays"):
+        return base_related
+
+    # Outgoing: replace base outgoing set with effective outgoing relations on akousma_id.
+    incoming = [link for link in base_related if link.get("direction") == "incoming"]
+    eff_self = effective_record(store, akousma_id)
+    outgoing: list[dict[str, Any]] = []
+    if eff_self is not None:
+        for rel in (eff_self.get("lineage") or {}).get("relations") or []:
+            if not isinstance(rel, dict) or not rel.get("target_akousma_id"):
+                continue
+            item: dict[str, Any] = {
+                "direction": "outgoing",
+                "type": rel.get("type"),
+                "akousma_id": rel.get("target_akousma_id"),
+            }
+            if rel.get("note") is not None:
+                item["note"] = rel.get("note")
+            outgoing.append(item)
+
+    # Incoming: reconcile any source record with relation overlays targeting akousma_id.
+    overlay_sources = set(_overlay_target_ids(store))
+    if overlay_sources:
+        incoming = [
+            link for link in incoming if link.get("akousma_id") not in overlay_sources
+        ]
+        for src_id in sorted(overlay_sources):
+            if src_id == akousma_id:
+                continue
+            eff_src = effective_record(store, src_id)
+            if eff_src is None:
+                continue
+            for rel in (eff_src.get("lineage") or {}).get("relations") or []:
+                if isinstance(rel, dict) and rel.get("target_akousma_id") == akousma_id:
+                    item = {
+                        "direction": "incoming",
+                        "type": rel.get("type"),
+                        "akousma_id": src_id,
+                    }
+                    if rel.get("note") is not None:
+                        item["note"] = rel.get("note")
+                    incoming.append(item)
+
+    return outgoing + incoming
+
+
 def cards(store, found: list[dict[str, Any]], *, local_listener_id: str | None = None) -> list[dict[str, Any]]:
     index = _revision_index(store)
     return [
@@ -228,7 +468,11 @@ def list_records(
         from akousmata_app.access_view import find
         if listener_type is not None and listener_type not in _akousma().AUDITUM_LISTENER_TYPES:
             raise ValueError("Unknown listener type")
-        return [record for record in find(store, facets, locals(), limit) if record.get("record_kind") != "representation_record"]
+        return [
+            effective_record(store, record["akousma_id"], base=record) or record
+            for record in find(store, facets, locals(), limit)
+            if record.get("record_kind") != "representation_record"
+        ]
     try:
         found = store.query(
             originating_app=app,
@@ -254,7 +498,11 @@ def list_records(
             limit=limit,
             **kwargs,
         )
-    return [record for record in found if record.get("record_kind") != "representation_record"]
+    return [
+        effective_record(store, record["akousma_id"], base=record) or record
+        for record in found
+        if record.get("record_kind") != "representation_record"
+    ]
 
 
 def summary_line(record: dict[str, Any]) -> str:
@@ -340,24 +588,31 @@ def card(
 
 
 def detail(store, akousma_id: str, *, local_listener_id: str | None = None) -> dict[str, Any] | None:
-    record = store.get(akousma_id)
-    if record is None or record.get("record_kind") == "representation_record":
+    base = store.get(akousma_id)
+    if base is None or base.get("record_kind") == "representation_record":
         return None
+    record = effective_record(store, akousma_id, base=base) or base
+    overlays = _topo_sort_overlays(store.list_overlays(akousma_id)) if hasattr(store, "list_overlays") else []
+    canonical_sha256 = store.record_sha256(akousma_id) if hasattr(store, "record_sha256") else None
     parents = [pid for pid in store.parents(akousma_id)]
     children = [cid for cid in store.children(akousma_id)]
-    related = store.related(akousma_id) if hasattr(store, "related") else []
-    audio_path = resolve_audio_path(store, record)
+    related = _effective_related(store, akousma_id)
+    # Audio resolution and access projections always consult the canonical base record.
+    audio_path = resolve_audio_path(store, base)
     lifecycle = revision_lifecycle(store, akousma_id)
-    owned = owned_human_record(record, local_listener_id)
+    owned = owned_human_record(base, local_listener_id)
     from akousmata_app.listening_relations import project
     from akousmata_app.access_view import project as access_project
     return {
-        "access_view": access_project(record),
-        "listening_relations": project(record, store.get),
+        "access_view": access_project(base),
+        "listening_relations": project(base, store.get),
         "record": record,
         "card": card(record, lifecycle=lifecycle, local_listener_id=local_listener_id),
         "summary": summary_line(record),
-        "accountability": auditum_summary(record),
+        "accountability": auditum_summary(base),
+        "overlays": overlays,
+        "overlay_count": len(overlays),
+        "canonical_record_sha256": canonical_sha256,
         "parents": [_ref(store, pid) for pid in parents],
         "children": [_ref(store, cid) for cid in children],
         "related": [
@@ -368,7 +623,7 @@ def detail(store, akousma_id: str, *, local_listener_id: str | None = None) -> d
         "human_record": {
             "owned_locally": owned,
             "editable": owned and lifecycle["is_head"] and len(lifecycle["head_ids"]) == 1,
-            "owner_listener_id": _human_record_meta(record).get("owner_listener_id"),
+            "owner_listener_id": _human_record_meta(base).get("owner_listener_id"),
         },
         "revision": {
             "root_id": lifecycle["root_id"],
@@ -378,7 +633,7 @@ def detail(store, akousma_id: str, *, local_listener_id: str | None = None) -> d
                 {
                     "akousma_id": item["akousma_id"],
                     "created_at": item.get("created_at"),
-                    "summary": summary_line(item),
+                    "summary": summary_line(effective_record(store, item["akousma_id"], base=item) or item),
                     "record_class": record_class(item),
                     "listener_types": listener_types(item),
                     "owned_human_record": owned_human_record(item, local_listener_id),
@@ -575,7 +830,7 @@ def auditum_summary(record: dict[str, Any], *, known_record_ids: set[str] | None
 
 
 def _ref(store, akousma_id: str) -> dict[str, Any]:
-    record = store.get(akousma_id)
+    record = effective_record(store, akousma_id)
     if record is None:
         return {"akousma_id": akousma_id, "summary": "(missing record — absence is information)", "missing": True}
     return {"akousma_id": akousma_id, "summary": summary_line(record), "missing": False}
@@ -584,7 +839,7 @@ def _ref(store, akousma_id: str) -> dict[str, Any]:
 def _ref_summary(store, akousma_id: str | None) -> str:
     if not akousma_id:
         return ""
-    record = store.get(akousma_id)
+    record = effective_record(store, akousma_id)
     return summary_line(record) if record else "(missing record)"
 
 
@@ -947,42 +1202,137 @@ def revise_human_record(
     return revised
 
 
-def update_record(store, akousma_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-    """Curate app-owned metadata only (tags, annotations, summary, location).
-
-    This is deliberately separate from revising a human listening account.
-    Machine listening/event/core fields remain protected by Earworm. Location
-    is listener-annotatable per spec v1.2; ``{}`` clears it.
-    """
+def update_record_with_overlay(
+    store,
+    akousma_id: str,
+    patch: dict[str, Any],
+    *,
+    actor: str = "akousmata:curation",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Curate app-owned metadata via append-only overlays without rewriting canonical receipts."""
     unknown = set(patch) - EDITABLE_FIELDS
     if unknown:
         raise ValueError(f"not editable: {', '.join(sorted(unknown))}. Editable: {', '.join(sorted(EDITABLE_FIELDS))}")
-    record = store.get(akousma_id)
-    if record is None:
+    base = store.get(akousma_id)
+    if base is None:
         raise KeyError(f"akousma not found: {akousma_id}")
+
+    curation: dict[str, Any] = {}
     if "tags" in patch:
-        record["tags"] = [str(t) for t in (patch["tags"] or []) if str(t).strip()]
+        curation["tags_set"] = [str(t) for t in (patch["tags"] or []) if str(t).strip()]
     if "summary" in patch:
         summary = str(patch["summary"] or "").strip()
         if summary:
-            record["summary"] = summary
+            curation["summary_set"] = summary
         else:
-            record.pop("summary", None)
+            curation["summary_cleared"] = True
     if "annotations" in patch and isinstance(patch["annotations"], dict):
-        record.setdefault("annotations", {}).update(patch["annotations"])
+        curation["annotations_patch"] = dict(patch["annotations"])
     if "location" in patch:
         value = patch["location"]
         if not isinstance(value, dict):
             raise ValueError("location must be an object with lat/lon, or {} to clear it")
         if not value:
-            record.pop("location", None)
+            curation["location_cleared"] = True
         else:
-            record["location"] = _checked_location(value)
+            curation["location_set"] = _checked_location(value)
+    curation["edited_at"] = _utc_now()
+
+    if hasattr(store, "append_overlay"):
+        payload: dict[str, Any] = {"akousmata_curation": curation}
+        if "summary_set" in curation:
+            payload["summary"] = curation["summary_set"]
+        overlay = store.append_overlay(
+            akousma_id,
+            kind="summary_rename",
+            payload=payload,
+            actor=actor,
+        )
+        eff = effective_record(store, akousma_id, base=base)
+        return (eff if eff is not None else base), overlay
+
+    # Legacy pre-0.12 fallback when store lacks append_overlay.
+    record = deepcopy(base)
+    if "tags_set" in curation:
+        record["tags"] = curation["tags_set"]
+    if "summary_set" in curation:
+        record["summary"] = curation["summary_set"]
+    elif curation.get("summary_cleared"):
+        record.pop("summary", None)
+    if "annotations_patch" in curation:
+        record.setdefault("annotations", {}).update(curation["annotations_patch"])
+    if curation.get("location_cleared"):
+        record.pop("location", None)
+    elif "location_set" in curation:
+        record["location"] = curation["location_set"]
     app_extension = record.setdefault("extensions", {}).setdefault("akousmata.app", {})
-    app_extension["edited_at"] = _utc_now()  # compatibility with <=0.6 clients
-    app_extension["curation_edited_at"] = app_extension["edited_at"]
+    app_extension["edited_at"] = curation["edited_at"]
+    app_extension["curation_edited_at"] = curation["edited_at"]
     store.put(record)
+    return record, None
+
+
+def update_record(store, akousma_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    """Curate app-owned metadata only (tags, annotations, summary, location).
+
+    This is deliberately separate from revising a human listening account.
+    Recorded as an append-only overlay so the canonical akousma receipt in
+    ``store.get(akousma_id)`` stays immutable.
+    """
+    record, _overlay = update_record_with_overlay(store, akousma_id, patch)
     return record
+
+
+def add_relation_with_overlay(
+    store,
+    akousma_id: str,
+    rel_type: str,
+    target_akousma_id: str,
+    note: str | None = None,
+    *,
+    local_listener_id: str | None = None,
+    same_source_verified: bool = False,
+    actor: str = "akousmata:curation",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    lib = _akousma()
+    base = store.get(akousma_id)
+    if base is None:
+        raise KeyError(f"akousma not found: {akousma_id}")
+    target = store.get(target_akousma_id)
+    if target is None:
+        raise KeyError(f"akousma not found: {target_akousma_id}")
+    if rel_type in {"response_to", "same_source_as"}:
+        if not owned_human_record(base, local_listener_id):
+            raise PermissionError(f"{rel_type} links must originate from a locally owned human record")
+        if record_class(target) not in {"agent", "hybrid"}:
+            raise ValueError(f"{rel_type} target must contain an attributable agent or hybrid listening")
+    if rel_type == "same_source_as" and not same_source_verified:
+        raise ValueError("same_source_as requires explicit source verification")
+
+    rel_obj = lib.relation(rel_type, target_akousma_id, note)
+    if hasattr(store, "append_overlay"):
+        eff = effective_record(store, akousma_id, base=base) or base
+        existing_rels = (eff.get("lineage") or {}).get("relations") or []
+        if any(
+            r.get("type") == rel_type and r.get("target_akousma_id") == target_akousma_id
+            for r in existing_rels
+        ):
+            return eff, None
+        overlay = store.append_overlay(
+            akousma_id,
+            kind="relation",
+            payload=rel_obj,
+            actor=actor,
+        )
+        updated = effective_record(store, akousma_id, base=base)
+        return (updated if updated is not None else eff), overlay
+
+    record = deepcopy(base)
+    relations = record.setdefault("lineage", {}).setdefault("relations", [])
+    if not any(r.get("type") == rel_type and r.get("target_akousma_id") == target_akousma_id for r in relations):
+        relations.append(rel_obj)
+        store.put(record)
+    return record, None
 
 
 def add_relation(
@@ -995,31 +1345,55 @@ def add_relation(
     local_listener_id: str | None = None,
     same_source_verified: bool = False,
 ) -> dict[str, Any]:
-    lib = _akousma()
-    record = store.get(akousma_id)
-    if record is None:
-        raise KeyError(f"akousma not found: {akousma_id}")
-    target = store.get(target_akousma_id)
-    if target is None:
-        raise KeyError(f"akousma not found: {target_akousma_id}")
-    if rel_type in {"response_to", "same_source_as"}:
-        if not owned_human_record(record, local_listener_id):
-            raise PermissionError(f"{rel_type} links must originate from a locally owned human record")
-        if record_class(target) not in {"agent", "hybrid"}:
-            raise ValueError(f"{rel_type} target must contain an attributable agent or hybrid listening")
-    if rel_type == "same_source_as" and not same_source_verified:
-        raise ValueError("same_source_as requires explicit source verification")
-    relations = record.setdefault("lineage", {}).setdefault("relations", [])
-    if not any(r.get("type") == rel_type and r.get("target_akousma_id") == target_akousma_id for r in relations):
-        relations.append(lib.relation(rel_type, target_akousma_id, note))
-        store.put(record)
+    record, _overlay = add_relation_with_overlay(
+        store,
+        akousma_id,
+        rel_type,
+        target_akousma_id,
+        note,
+        local_listener_id=local_listener_id,
+        same_source_verified=same_source_verified,
+    )
     return record
 
 
-def remove_relation(store, akousma_id: str, rel_type: str, target_akousma_id: str) -> dict[str, Any]:
-    record = store.get(akousma_id)
-    if record is None:
+def remove_relation_with_overlay(
+    store,
+    akousma_id: str,
+    rel_type: str,
+    target_akousma_id: str,
+    *,
+    actor: str = "akousmata:curation",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    base = store.get(akousma_id)
+    if base is None:
         raise KeyError(f"akousma not found: {akousma_id}")
+    if hasattr(store, "append_overlay"):
+        eff = effective_record(store, akousma_id, base=base) or base
+        relations = (eff.get("lineage") or {}).get("relations") or []
+        if not any(
+            r.get("type") == rel_type and r.get("target_akousma_id") == target_akousma_id
+            for r in relations
+        ):
+            return eff, None
+        overlay = store.append_overlay(
+            akousma_id,
+            kind="summary_rename",
+            payload={
+                "akousmata_curation": {
+                    "relation_remove": {
+                        "type": rel_type,
+                        "target_akousma_id": target_akousma_id,
+                    },
+                    "edited_at": _utc_now(),
+                }
+            },
+            actor=actor,
+        )
+        updated = effective_record(store, akousma_id, base=base)
+        return (updated if updated is not None else eff), overlay
+
+    record = deepcopy(base)
     relations = record.get("lineage", {}).get("relations") or []
     kept = [r for r in relations if not (r.get("type") == rel_type and r.get("target_akousma_id") == target_akousma_id)]
     if len(kept) != len(relations):
@@ -1028,6 +1402,11 @@ def remove_relation(store, akousma_id: str, rel_type: str, target_akousma_id: st
         else:
             record["lineage"].pop("relations", None)
         store.put(record)
+    return record, None
+
+
+def remove_relation(store, akousma_id: str, rel_type: str, target_akousma_id: str) -> dict[str, Any]:
+    record, _overlay = remove_relation_with_overlay(store, akousma_id, rel_type, target_akousma_id)
     return record
 
 
@@ -1101,6 +1480,26 @@ def map_points(store) -> dict[str, Any]:
             if isinstance((record.get("location") or {}).get("lat"), (int, float))
             and isinstance((record.get("location") or {}).get("lon"), (int, float))
         ]
+    located_by_id: dict[str, dict[str, Any]] = {
+        record["akousma_id"]: (effective_record(store, record["akousma_id"], base=record) or record)
+        for record in located
+    }
+    for rid in _overlay_target_ids(store):
+        eff = effective_record(store, rid)
+        if eff is None or eff.get("record_kind") == "representation_record":
+            located_by_id.pop(rid, None)
+            continue
+        loc = eff.get("location") or {}
+        if isinstance(loc.get("lat"), (int, float)) and isinstance(loc.get("lon"), (int, float)):
+            located_by_id[rid] = eff
+        else:
+            located_by_id.pop(rid, None)
+    located = [
+        rec
+        for rec in located_by_id.values()
+        if isinstance((rec.get("location") or {}).get("lat"), (int, float))
+        and isinstance((rec.get("location") or {}).get("lon"), (int, float))
+    ]
     total = store.conn.execute("SELECT COUNT(*) AS n FROM akousmata").fetchone()["n"]
     points = []
     for record in located:
