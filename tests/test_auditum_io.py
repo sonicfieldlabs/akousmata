@@ -396,6 +396,12 @@ class AuditumIOTests(unittest.TestCase):
             )
             self.assertEqual(rev_imp.status_code, 200, rev_imp.text)
             rev_gid = rev_imp.json()["genesis_id"]
+            self.assertEqual(self.client.get(f"/api/auditum/{rev_gid}/media/m0?audience=public").status_code, 403)
+            with open_store() as host:
+                summary, _, _, layers, _ = host.verified_auditum(rev_gid)
+                receipts = [lid for lid, item in layers.items() if item.get("subtype") == "media_release"]
+                for audience in ("public", "research"):
+                    host.approve_auditum_media(summary["archive_sha256"], audience=audience, receipt_ids=receipts)
             rev_detail = self.client.get(f"/api/auditum/{rev_gid}").json()
             m0 = next(m for m in rev_detail["media"] if m.get("id") == "m0")
             self.assertIn("research", m0.get("revoked_audiences", []))
@@ -420,15 +426,20 @@ class AuditumIOTests(unittest.TestCase):
                 content=exp_path.read_bytes(),
                 headers={"Content-Type": "application/vnd.auditum+zip"},
             )
-            self.assertEqual(exp_imp.status_code, 200, exp_imp.text)
-            exp_gid = exp_imp.json()["genesis_id"]
-            with open_store() as store:
+            self.assertEqual(exp_imp.status_code, 400, exp_imp.text)
+            self.assertIn("Stale", exp_imp.text)
+            with tempfile.TemporaryDirectory() as directory, akousma.AkousmataStore(directory) as store:
+                exp_gid = import_auditum(store, exp_path.read_bytes())["genesis_id"]
+                summary, _, _, layers, _ = store.verified_auditum(exp_gid)
+                receipts = [lid for lid, item in layers.items() if item.get("subtype") == "media_release"]
+                store.approve_auditum_media(summary["archive_sha256"], audience="research", receipt_ids=receipts)
+                resolve_auditum_media(store, exp_gid, "m0", now_utc=datetime(2026, 12, 27, 9, 30, tzinfo=timezone.utc))
                 with self.assertRaises(PermissionError):
                     resolve_auditum_media(
                         store,
                         exp_gid,
                         "m0",
-                        now_utc=datetime(2099, 1, 1, tzinfo=timezone.utc),
+                        now_utc=datetime(2026, 12, 27, 10, tzinfo=timezone.utc),
                     )
 
     def test_ephemeral_local_media_is_refused(self) -> None:
@@ -585,6 +596,11 @@ class AuditumIOTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as dst_tmp:
             with akousma.AkousmataStore(dst_tmp) as dst:
+                with self.assertRaises(PermissionError):
+                    import_auditum(dst, archive_bytes, import_akousma=True)
+                self.assertIsNone(dst.get(self.parent_id))
+                self.assertEqual(dst.list_auditums(), [])
+                dst.approve_auditum_media(exp["sha256"], audience="owner_local", local_snapshot=True)
                 imp = import_auditum(dst, archive_bytes, import_akousma=True)
                 self.assertTrue(imp["imported"])
                 self.assertEqual(imp["akousma_id"], self.parent_id)
@@ -609,6 +625,131 @@ class AuditumIOTests(unittest.TestCase):
                 headers={"Content-Type": "application/vnd.auditum+zip"},
             )
             self.assertEqual(too_big.status_code, 413)
+
+    def test_strict_options_ranges_and_forget_after_import(self):
+        with open_store() as store:
+            exported = export_auditum(store, self.parent_id)
+            raw = exported["archive_bytes"]
+            gid = import_auditum(store, raw)["genesis_id"]
+        route = f"/api/auditum/{gid}"
+        media = route + "/media/m0"
+        for endpoint in ("/api/auditum", route, media):
+            self.assertEqual(self.client.get(endpoint, headers={"Host": "foreign.invalid"}).status_code, 400)
+        for spec in ("+1-3", "1_0-", "-0", "1- 2", "1-2,4-5", "0-+2", "--2"):
+            response = self.client.get(media, headers={"Range": "bytes=" + spec})
+            self.assertEqual(response.status_code, 416)
+            self.assertEqual(response.headers["Content-Range"], f"bytes */{len(self.wav_bytes)}")
+        for key in ("verify_signatures", "import_akousma"):
+            for value in ("false", 1, None):
+                response = self.client.post("/api/auditum/import", json={
+                    "archive_base64": base64.b64encode(raw).decode(), key: value})
+                self.assertEqual(response.status_code, 400)
+            response = self.client.post(f"/api/auditum/import?{key}=true", json={
+                "archive_base64": base64.b64encode(raw).decode(), key: False})
+            self.assertEqual(response.status_code, 400)
+        for value in ("false", 0, None):
+            self.assertEqual(self.client.post("/api/auditum/export", json={
+                "akousma_id": self.parent_id, "include_audio": value}).status_code, 422)
+        with open_store() as store:
+            store.forget(self.parent_id)
+        self.assertEqual(self.client.get("/api/auditum").json()["records"], [])
+        for endpoint in (route, media):
+            self.assertEqual(self.client.get(endpoint).status_code, 404)
+        self.assertEqual(self.client.post("/api/auditum/import", content=raw,
+                                          headers={"Content-Type": "application/octet-stream"}).status_code, 400)
+
+    def test_manual_account_isolation_and_explicit_absence(self):
+        from akousma.auditum_bridge import auditum_to_akousma
+        from akousmata_app.records import create_manual_memory
+
+        with open_store() as store:
+            record = create_manual_memory(
+                store, summary="sensitive-title", notes="sensitive-notes", place="sensitive-place", heard=False,
+                human_profile={"listener_id": "sensitive-listener", "privacy": "private"},
+            )
+            rid = record["akousma_id"]
+            with self.assertRaisesRegex(ValueError, "consent"):
+                export_auditum(store, rid, projection="redacted", include_audio=False)
+            record["provenance"]["consent_status"] = "owned"
+            store.put(record)
+            full = export_auditum(store, rid, include_audio=False)["archive_bytes"]
+            self.assertEqual(auditum_to_akousma(full, verify_legacy_digest=True), record)
+            redacted = export_auditum(store, rid, projection="redacted", include_audio=False,
+                                       strip_audiences=["another"])["archive_bytes"]
+            path = Path(self.tmp.name) / "manual.auditum"
+            path.write_bytes(redacted)
+            c = auditum.load_container(path)
+            content = b"".join(c.payloads.values())
+            self.assertNotIn(b"sensitive-", content)
+            self.assertIn(b'"confirmed":false', content)
+            self.assertNotIn(b'"basis":"observed"', content)
+            self.assertNotIn(b"owner_listener_id", content)
+
+    def test_archive_spectral_policy_missing_record_and_legacy_grant(self):
+        import time
+        from akousma.auditum_bridge import akousma_to_auditum
+        from akousmata_app import derivatives
+
+        with open_store() as store:
+            record = store.get(self.parent_id)
+            record["akousma_id"] = akousma.new_id("akm")
+            record["extensions"]["oida.spectral"] = {"bundle_id": "spectral-fixture"}
+            raw = akousma_to_auditum(record, store=store)
+            gid = import_auditum(store, raw)["genesis_id"]
+            store.approve_auditum_media(hashlib.sha256(raw).hexdigest(), audience="owner_local", local_snapshot=True)
+            self.assertFalse(inspect_auditum(store, gid)["media"][0]["playable"])
+            with self.assertRaises(PermissionError):
+                resolve_auditum_media(store, gid, "m0")
+            store.put(record)
+            derivatives._tables(store)
+            issued = derivatives._policy_digest(record, record["extensions"]["oida.spectral"])
+            store.conn.execute("INSERT INTO akousmata_derivative_grants VALUES (?,?,?,?)",
+                               (record["akousma_id"], issued, time.time()+3600, "reauthorization_required"))
+            store.conn.commit()
+            with self.assertRaisesRegex(PermissionError, "reauthorization"):
+                resolve_auditum_media(store, gid, "m0")
+            self.assertFalse(inspect_auditum(store, gid)["media"][0]["playable"])
+
+    def test_effective_search_wiki_relations_and_sequence(self):
+        from akousmata_app import records, relation_index, watcher, wiki
+        from akousma.auditum_bridge import akousma_to_auditum
+
+        watcher.run_once(batch_size=1)
+        with open_store() as store:
+            before = store.get(self.parent_id)
+            records.update_record(store, self.parent_id, {"tags": ["new-tag"], "summary": "curated title"})
+            records.add_relation(store, self.parent_id, "series_with", self.child_id, "first relation")
+            records.add_relation(store, self.parent_id, "compares_with", self.child_id, "second relation")
+            historical = akousma.new_akousma(audio={"asset_id": "old"}, originating_app="oida",
+                                             tags=["new-tag"], summary="older recording")
+            historical["created_at"] = "2001-01-01T00:00:00Z"
+            import_auditum(store, akousma_to_auditum(historical), import_akousma=True)
+            self.assertEqual(records.list_records(store, text="curated title", limit=1)[0]["akousma_id"], self.parent_id)
+            self.assertEqual(records.list_records(store, tag="new-tag", offset=1, limit=1)[0]["akousma_id"],
+                             historical["akousma_id"])
+            self.assertEqual(records.list_records(store, tag="rain"), [])
+            self.assertEqual(records.list_records(store, text="harbor rain at dawn"), [])
+            self.assertIn("curated title", wiki.tag_page(store, "new-tag"))
+            self.assertNotIn(self.parent_id, wiki.tag_page(store, "rain"))
+            first = relation_index.page(store, self.child_id, limit=1)
+            self.assertEqual(first["total"], 2)
+            self.assertEqual(first["edges"][0]["direction"], "incoming")
+            self.assertEqual(relation_index.page(store, self.parent_id)["total"], 2)
+            records.remove_relation(store, self.parent_id, "series_with", self.child_id)
+            with self.assertRaises(RuntimeError):
+                relation_index.page(store, self.child_id, limit=1, cursor=first["next_cursor"])
+            self.assertEqual(relation_index.page(store, self.child_id, rel_type="series_with")["total"], 0)
+            self.assertEqual(relation_index.page(store, self.parent_id)["total"], 1)
+            self.assertEqual(store.get(self.parent_id), before)
+            sequence = store.change_sequence()
+        result = watcher.run_once(batch_size=1)
+        self.assertEqual(result["cursor"]["sequence"], sequence)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(watcher.run_once(batch_size=1)["ingested"], 0)
+        root = Path(self.tmp.name) / "wiki"
+        self.assertIn("curated title", (root / "records" / (self.parent_id + ".md")).read_text())
+        self.assertIn("older recording", (root / "index.md").read_text())
+        self.assertNotIn(self.parent_id, (root / "tags/rain.md").read_text())
 
 
 if __name__ == "__main__":

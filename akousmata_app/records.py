@@ -165,182 +165,24 @@ def revision_lifecycle(store, akousma_id: str) -> dict[str, Any]:
     return state
 
 
-def _topo_sort_overlays(overlays: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order overlays in causal DAG order (parent_overlay_ids), breaking ties by (created_at, overlay_id)."""
-    if len(overlays) <= 1:
-        return list(overlays)
-    by_id = {ov["overlay_id"]: ov for ov in overlays}
-    children: dict[str, list[str]] = {oid: [] for oid in by_id}
-    indegree: dict[str, int] = {oid: 0 for oid in by_id}
-    for oid, ov in by_id.items():
-        for pid in ov.get("parent_overlay_ids") or []:
-            if pid in by_id and pid != oid:
-                children[pid].append(oid)
-                indegree[oid] += 1
-    ready = sorted(
-        (oid for oid, deg in indegree.items() if deg == 0),
-        key=lambda oid: (str(by_id[oid].get("created_at") or ""), oid),
-    )
-    ordered: list[dict[str, Any]] = []
-    while ready:
-        oid = ready.pop(0)
-        ordered.append(by_id[oid])
-        for cid in children[oid]:
-            indegree[cid] -= 1
-            if indegree[cid] == 0:
-                ready.append(cid)
-                ready.sort(key=lambda item_id: (str(by_id[item_id].get("created_at") or ""), item_id))
-    if len(ordered) < len(overlays):
-        seen = {ov["overlay_id"] for ov in ordered}
-        ordered.extend(
-            sorted(
-                (ov for ov in overlays if ov["overlay_id"] not in seen),
-                key=lambda ov: (str(ov.get("created_at") or ""), ov["overlay_id"]),
-            )
-        )
-    return ordered
-
-
-def _fold_overlays_on_base(
-    canonical_base: dict[str, Any],
-    overlays: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Fold append-only overlays (standard akousma + Akousmata curation) in causal DAG order.
-
-    Never mutates ``canonical_base``; operates strictly on a deep copy.
-    """
-    record = deepcopy(canonical_base)
-    if not overlays:
-        return record
-
-    for overlay in _topo_sort_overlays(overlays):
-        kind = overlay.get("kind")
-        payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
-        curation = payload.get("akousmata_curation")
-        if isinstance(curation, dict):
-            if "tags_set" in curation and isinstance(curation["tags_set"], list):
-                record["tags"] = list(curation["tags_set"])
-            if "summary_set" in curation and isinstance(curation["summary_set"], str):
-                record["summary"] = curation["summary_set"]
-            elif curation.get("summary_cleared") is True:
-                record.pop("summary", None)
-            if isinstance(curation.get("annotations_patch"), dict):
-                record.setdefault("annotations", {}).update(deepcopy(curation["annotations_patch"]))
-            if curation.get("location_cleared") is True:
-                record.pop("location", None)
-            elif isinstance(curation.get("location_set"), dict):
-                record["location"] = deepcopy(curation["location_set"])
-            edited_at = curation.get("edited_at")
-            if isinstance(edited_at, str) and edited_at:
-                app_ext = record.setdefault("extensions", {}).setdefault("akousmata.app", {})
-                app_ext["edited_at"] = edited_at
-                app_ext["curation_edited_at"] = edited_at
-            rem = curation.get("relation_remove")
-            if isinstance(rem, dict):
-                rtype = rem.get("type")
-                rtgt = rem.get("target_akousma_id")
-                existing_rels = list((record.get("lineage") or {}).get("relations") or [])
-                kept = [
-                    r
-                    for r in existing_rels
-                    if not (r.get("type") == rtype and r.get("target_akousma_id") == rtgt)
-                ]
-                if kept:
-                    record.setdefault("lineage", {"parent_akousma_ids": []})["relations"] = kept
-                elif isinstance(record.get("lineage"), dict):
-                    record["lineage"].pop("relations", None)
-            continue
-
-        if kind == "summary_rename":
-            if "summary" in payload:
-                record["summary"] = payload["summary"]
-            if isinstance(payload.get("tags"), list):
-                tags = list(record.get("tags") or [])
-                for t in payload["tags"]:
-                    if t not in tags:
-                        tags.append(t)
-                record["tags"] = tags
-        elif kind == "evaluation":
-            exts = record.setdefault("extensions", {})
-            if isinstance(payload.get("namespace"), str) and "value" in payload:
-                exts[payload["namespace"]] = deepcopy(payload["value"])
-            else:
-                eval_block = dict(exts.get("algophony.eval") or {}) if isinstance(exts.get("algophony.eval"), dict) else {}
-                eval_block.update(deepcopy(payload))
-                exts["algophony.eval"] = eval_block
-        elif kind == "relation":
-            lineage = record.setdefault("lineage", {"parent_akousma_ids": []})
-            existing_rels = list(lineage.get("relations") or [])
-            candidates: list[dict[str, Any]] = []
-            if isinstance(payload.get("relations"), list):
-                candidates.extend(r for r in payload["relations"] if isinstance(r, dict))
-            elif isinstance(payload.get("relation"), dict):
-                candidates.append(payload["relation"])
-            elif "type" in payload and "target_akousma_id" in payload:
-                candidates.append(payload)
-            for rel in candidates:
-                if rel not in existing_rels:
-                    existing_rels.append(deepcopy(rel))
-            lineage["relations"] = existing_rels
-        elif kind == "annotation":
-            ann = record.setdefault("annotations", {})
-            if isinstance(payload.get("key"), str) and "value" in payload:
-                ann[payload["key"]] = deepcopy(payload["value"])
-            else:
-                for k, v in payload.items():
-                    if k == "tags" and isinstance(v, list):
-                        tags = list(record.get("tags") or [])
-                        for t in v:
-                            if t not in tags:
-                                tags.append(t)
-                        record["tags"] = tags
-                    else:
-                        ann[k] = deepcopy(v)
-        elif kind == "lineage_attestation":
-            exts = record.setdefault("extensions", {})
-            att_list = list(exts.get("lineage_attestations") or []) if isinstance(exts.get("lineage_attestations"), list) else []
-            att_entry = deepcopy(payload)
-            att_entry.setdefault("overlay_id", overlay["overlay_id"])
-            att_entry.setdefault("supersedes_owner_record", False)
-            att_list.append(att_entry)
-            exts["lineage_attestations"] = att_list
-        elif kind == "relisten":
-            exts = record.setdefault("extensions", {})
-            rel_list = list(exts.get("relisten_overlays") or []) if isinstance(exts.get("relisten_overlays"), list) else []
-            rel_list.append({
-                "overlay_id": overlay["overlay_id"],
-                "created_at": overlay["created_at"],
-                "actor": overlay["actor"],
-                "payload": deepcopy(payload),
-            })
-            exts["relisten_overlays"] = rel_list
-            ns = payload.get("namespace")
-            entry = payload.get("entry")
-            if isinstance(ns, str) and isinstance(entry, dict):
-                listening = record.setdefault("listening", {})
-                if ns not in listening:
-                    listening[ns] = deepcopy(entry)
-
-    return record
-
-
-def effective_record(
-    store,
-    akousma_id: str,
-    *,
-    base: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Return the non-destructive effective view for ``akousma_id`` (canonical + overlays)."""
-    canonical = base if base is not None else store.get(akousma_id)
-    if canonical is None:
-        return None
-    if hasattr(store, "list_overlays"):
-        overlays = store.list_overlays(akousma_id)
-        if overlays:
-            return _fold_overlays_on_base(canonical, overlays)
-    if hasattr(store, "effective_record"):
+def effective_record(store, akousma_id: str, *, base: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Use the shared causal folder without mutating the canonical source."""
+    if base is None:
         return store.effective_record(akousma_id)
-    return deepcopy(canonical)
+    return _akousma().fold_overlays(base, store.list_overlays(akousma_id))
+
+
+def effective_tags(store):
+    """Adjust indexed tag counts for precisely those records with overlays."""
+    from collections import Counter
+
+    counts = Counter({row["tag"]: row["count"] for row in store.tags()})
+    for rid in _overlay_target_ids(store):
+        base = store.get(rid)
+        if base:
+            counts.subtract(base.get("tags", []))
+            counts.update(effective_record(store, rid, base=base).get("tags", []))
+    return [{"tag": k, "count": v} for k, v in sorted(counts.items(), key=lambda x: (-x[1], x[0])) if v > 0]
 
 
 def _overlay_target_ids(store) -> list[str]:
@@ -441,8 +283,10 @@ def list_records(
     oldest_first: bool = False,
 ) -> list[dict[str, Any]]:
     kwargs: dict[str, Any] = {}
-    if offset or oldest_first:
-        kwargs.update(offset=offset, oldest_first=oldest_first)
+    if offset < 0:
+        raise ValueError("offset must be nonnegative")
+    if oldest_first:
+        kwargs["oldest_first"] = True
     if covenant_id is not None:
         # py-akousma >= 0.4; older stores simply have no covenant column
         kwargs["covenant_id"] = covenant_id
@@ -462,47 +306,57 @@ def list_records(
         kwargs["record_class"] = record_class_filter
     if revision_of is not None:
         kwargs["revision_of"] = revision_of
+    targets = set(_overlay_target_ids(store))
+    post_filter = bool(targets and (text is not None or tag is not None))
     if facets:
         if offset or oldest_first:
             raise ValueError("Access-facet queries do not support pagination or date sorting")
         from akousmata_app.access_view import find
         if listener_type is not None and listener_type not in _akousma().AUDITUM_LISTENER_TYPES:
             raise ValueError("Unknown listener type")
-        return [
-            effective_record(store, record["akousma_id"], base=record) or record
-            for record in find(store, facets, locals(), limit)
-            if record.get("record_kind") != "representation_record"
-        ]
-    try:
-        found = store.query(
-            originating_app=app,
-            origin=origin,
-            source_type=source_type,
-            tag=tag,
-            text=text,
-            since=since,
-            until=until,
-            exclude_record_kind="representation_record",
-            limit=limit,
-            **kwargs,
-        )
-    except TypeError:
-        found = store.query(
-            originating_app=app,
-            origin=origin,
-            source_type=source_type,
-            tag=tag,
-            text=text,
-            since=since,
-            until=until,
-            limit=limit,
-            **kwargs,
-        )
-    return [
-        effective_record(store, record["akousma_id"], base=record) or record
-        for record in found
-        if record.get("record_kind") != "representation_record"
-    ]
+        filters = dict(locals())
+        if post_filter:
+            filters.update(text=None, tag=None)
+        candidates = find(store, facets, filters, -1 if post_filter else limit)
+    else:
+        def batches():
+            position = 0 if post_filter else offset
+            batch = 200 if post_filter else limit
+            while True:
+                rows = store.query(
+                    originating_app=app, origin=origin, source_type=source_type,
+                    tag=None if post_filter else tag, text=None if post_filter else text,
+                    since=since, until=until, exclude_record_kind="representation_record",
+                    offset=position, limit=batch, **kwargs,
+                )
+                yield from rows
+                if not post_filter or len(rows) < batch:
+                    return
+                position += len(rows)
+
+        candidates = batches()
+
+    matched = []
+    skip = offset if post_filter else 0
+    for base in candidates:
+        if base.get("record_kind") == "representation_record":
+            continue
+        rid = base["akousma_id"]
+        record = effective_record(store, rid, base=base) if rid in targets else base
+        if post_filter:
+            if tag is not None and tag not in record.get("tags", []):
+                continue
+            if text is not None and not store.conn.execute(
+                "SELECT ? LIKE ?", (json.dumps(record, ensure_ascii=False), f"%{text}%")
+            ).fetchone()[0]:
+                continue
+            if skip:
+                skip -= 1
+                continue
+        if limit >= 0 and len(matched) >= limit:
+            break
+        matched.append(record)
+    return matched
 
 
 def summary_line(record: dict[str, Any]) -> str:
@@ -592,7 +446,7 @@ def detail(store, akousma_id: str, *, local_listener_id: str | None = None) -> d
     if base is None or base.get("record_kind") == "representation_record":
         return None
     record = effective_record(store, akousma_id, base=base) or base
-    overlays = _topo_sort_overlays(store.list_overlays(akousma_id)) if hasattr(store, "list_overlays") else []
+    overlays = _akousma().topological_overlays(store.list_overlays(akousma_id))
     canonical_sha256 = store.record_sha256(akousma_id) if hasattr(store, "record_sha256") else None
     parents = [pid for pid in store.parents(akousma_id)]
     children = [cid for cid in store.children(akousma_id)]
@@ -1414,18 +1268,16 @@ def timeline(store, *, bucket: str = "day") -> dict[str, Any]:
     """Memories over time: counts per bucket with apps and top tags — the
     library's rhythm made visible."""
     from datetime import datetime
-    import json as _json
 
     sizes = {"day": 10, "month": 7, "year": 4}
     if bucket not in {*sizes, "season"}:
         raise ValueError("bucket must be day, month, season, or year")
     size = sizes.get(bucket)
-    rows = store.conn.execute("SELECT record FROM akousmata WHERE coalesce(json_extract(record,'$.record_kind'),'') <> 'representation_record' ORDER BY created_at ASC").fetchall()
+    rows = list_records(store, oldest_first=True, limit=-1)
     buckets: dict[str, dict[str, Any]] = {}
     weekdays: dict[str, int] = {}
     hours: dict[str, int] = {}
-    for row in rows:
-        record = _json.loads(row["record"])
+    for record in rows:
         timestamp = str(record.get("created_at") or "")
         try:
             moment = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))

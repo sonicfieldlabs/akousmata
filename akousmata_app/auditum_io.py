@@ -16,11 +16,10 @@ preserving all local governance boundaries:
 
 from __future__ import annotations
 
-import hashlib
 import re
 import tempfile
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,66 +36,6 @@ VALID_PROJECTIONS = ("full", "thin", "redacted", "absent")
 _GENESIS_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _LAYER_PATH_RE = re.compile(r"^layers/sha256/([0-9a-f]{64})\.json$")
-_DISCLOSURE_PATH_RE = re.compile(r"^disclosures/sha256/([0-9a-f]{64})\.json$")
-
-_SENSITIVE_OVERLAY_KEYS = frozenset({
-    "location_set",
-    "location",
-    "_private_answers",
-    "private_answers",
-    "private_note",
-    "private_notes",
-    "_private",
-    "_private_notes",
-})
-
-
-def _parse_rfc3339(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _strip_sensitive_from_obj(value: Any) -> Any:
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if k in _SENSITIVE_OVERLAY_KEYS:
-                continue
-            out[k] = _strip_sensitive_from_obj(v)
-        return out
-    if isinstance(value, list):
-        return [_strip_sensitive_from_obj(item) for item in value]
-    return deepcopy(value)
-
-
-def _sanitize_overlays_for_projection(
-    overlays: list[dict[str, Any]],
-    projection: str,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Strip location/private curation fields from overlays on redacted/absent exports."""
-    if projection not in ("redacted", "absent") or not overlays:
-        return overlays, False
-    cleaned_list: list[dict[str, Any]] = []
-    changed = False
-    for ov in overlays:
-        orig_payload = ov.get("payload") or {}
-        stripped_payload = _strip_sensitive_from_obj(orig_payload)
-        if stripped_payload != orig_payload:
-            changed = True
-            curation = stripped_payload.get("akousmata_curation")
-            if isinstance(curation, dict):
-                meaningful = {k for k in curation if k not in ("edited_at", "location_cleared")}
-                if not meaningful and set(stripped_payload) <= {"akousmata_curation"}:
-                    continue
-        copied = deepcopy(ov)
-        copied["payload"] = stripped_payload
-        cleaned_list.append(copied)
-    return cleaned_list, changed
 
 
 def _has_resolvable_audio(store, record: dict[str, Any]) -> bool:
@@ -120,135 +59,46 @@ def _extract_layers(container: auditum.ContainerData) -> dict[str, dict[str, Any
     return layers
 
 
-def _extract_disclosures(container: auditum.ContainerData) -> dict[str, dict[str, Any]]:
-    disclosures: dict[str, dict[str, Any]] = {}
-    for rel_path, raw in container.payloads.items():
-        match = _DISCLOSURE_PATH_RE.match(rel_path)
-        if match:
-            _, obj = verify_canonical_jcs(raw, path=rel_path)
-            disclosures[f"sha256:{match.group(1)}"] = obj
-    return disclosures
+def _check_spectral_grant(store, record, media_sha):
+    """Require a matching live local grant, even if only the archive carries the profile."""
+    from akousmata_app.derivatives import authorized_bundle
 
-
-def _ancestors(layers: dict[str, dict[str, Any]], start_id: str) -> set[str]:
-    seen: set[str] = set()
-    stack = list((layers.get(start_id) or {}).get("parent_ids") or [])
-    while stack:
-        current = stack.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        layer = layers.get(current)
-        if layer is not None:
-            stack.extend(layer.get("parent_ids") or [])
-    return seen
-
-
-def _evaluate_media_release_status(
-    manifest: dict[str, Any],
-    layers: dict[str, dict[str, Any]],
-    media_sha256: str,
-    *,
-    audience: str | None = None,
-    now_utc: datetime | None = None,
-) -> tuple[bool, str | None, list[str], list[str]]:
-    """Evaluate Auditum Core §6.5 media release, expiry, revocation, and forgetting rules.
-
-    Returns ``(allowed, denial_reason, active_audiences, revoked_audiences)``.
-    """
-    now = now_utc or datetime.now(timezone.utc)
-    genesis_id = manifest["genesis_id"]
-
-    # 1. Forgetting tombstones unconditionally forbid serving pruned media.
-    for layer in layers.values():
-        if layer.get("kind") == "forgetting":
-            if media_sha256 in (layer.get("pruned_media_sha256") or []):
-                return False, "Media was pruned by a forgetting tombstone", [], []
-
-    # 2. Collect governance media_release grants and revocations per audience.
-    grants_by_aud: dict[str, list[tuple[str, datetime]]] = {}
-    revocations_by_aud: dict[str, dict[str, datetime]] = {}
-    saw_any_release = False
-    saw_any_revocation = False
-
-    for lid, layer in layers.items():
-        if layer.get("kind") != "governance" or layer.get("subtype") != "media_release":
-            continue
-        created = _parse_rfc3339(layer.get("created_at"))
-        if created is None or created > now:
-            continue
-        layer_auth = layer.get("authority")
-        for rel in layer.get("media_releases") or []:
-            if not isinstance(rel, dict):
-                continue
-            if rel.get("media_sha256") != media_sha256 or rel.get("genesis_id") != genesis_id:
-                continue
-            if rel.get("authorized_by") != layer_auth:
-                continue
-            aud = rel.get("audience")
-            if not isinstance(aud, str) or not aud:
-                continue
-            saw_any_release = True
-            if rel.get("revoked") is True:
-                saw_any_revocation = True
-                revocations_by_aud.setdefault(aud, {})[lid] = created
-            else:
-                expires_at = rel.get("expires_at")
-                if expires_at is not None:
-                    exp_dt = _parse_rfc3339(expires_at)
-                    if exp_dt is None or exp_dt <= now:
-                        continue
-                grants_by_aud.setdefault(aud, []).append((lid, created))
-
-    # An audience has an active grant iff a non-expired grant is strictly later
-    # in both timestamp and causal ancestry than every revocation for that audience.
-    active_audiences: set[str] = set()
-    for aud, grants in grants_by_aud.items():
-        revs = revocations_by_aud.get(aud) or {}
-        for gid, gtime in grants:
-            if all(gtime > rtime for rtime in revs.values()) and (
-                not revs or set(revs.keys()) <= _ancestors(layers, gid)
-            ):
-                active_audiences.add(aud)
-                break
-
-    revoked_audiences = sorted(aud for aud in revocations_by_aud if aud not in active_audiences)
-    sorted_active = sorted(active_audiences)
-
-    if audience is not None:
-        if audience in active_audiences:
-            return True, None, sorted_active, revoked_audiences
-        if audience in revocations_by_aud:
-            return False, f"Media release grant for audience {audience!r} has been revoked", sorted_active, revoked_audiences
-        return False, f"No active media release grant for audience {audience!r}", sorted_active, revoked_audiences
-
-    projection = manifest.get("projection")
-    if projection != "full":
-        if not active_audiences:
-            if saw_any_revocation:
-                return False, "Media release grant has been revoked", sorted_active, revoked_audiences
-            if saw_any_release:
-                return False, "Media release grant has expired or is inactive", sorted_active, revoked_audiences
-            return False, "Non-full projection has no active media_release grant", sorted_active, revoked_audiences
-        return True, None, sorted_active, revoked_audiences
-
-    # Full (owner-local) archive: embedded media is locally playable unless all
-    # declared releases for it were explicitly revoked.
-    if saw_any_revocation and not active_audiences:
-        return False, "Media release grant has been revoked", sorted_active, revoked_audiences
-    return True, None, sorted_active, revoked_audiences
-
-
-def _check_spectral_grant(store, akousma_id: str | None) -> None:
-    if not akousma_id:
+    rid = record.get("akousma_id")
+    local = store.get(rid) if rid else None
+    spectral = (record.get("extensions") or {}).get("oida.spectral")
+    local_spectral = ((local or {}).get("extensions") or {}).get("oida.spectral")
+    if ("oida.spectral" not in (record.get("extensions") or {})
+            and "oida.spectral" not in ((local or {}).get("extensions") or {})
+            and record.get("schema_version") != "1.8.0"):
         return
-    record = store.get(akousma_id)
-    if record is None:
-        return
-    if "oida.spectral" in (record.get("extensions") or {}):
-        from akousmata_app.derivatives import authorized_bundle
+    if not local or local_spectral is None or (spectral is not None and spectral != local_spectral):
+        raise ValueError("Spectral audio requires its matching local derivative grant")
+    local_audio = local.get("audio") or {}
+    if not media_sha or (local_audio.get("content_hash") or "").removeprefix("sha256:") != media_sha:
+        raise ValueError("Spectral media does not match the local grant")
+    authorized_bundle(store, rid)
 
-        authorized_bundle(store, akousma_id)
+
+def _playback_policy(store, summary, layers, digest, *, audience=None, now_utc=None):
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+    allowed, revoked = store.media_authorization(
+        summary, layers, digest, audience=audience, evaluation_time=now_utc,
+    )
+    if not allowed:
+        reason = "Media release revoked" if revoked else "No current host-approved media release for this audience"
+        return False, reason, [], revoked
+    genesis = layers.get(summary["genesis_id"], {})
+    profile = (genesis.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID) or {}
+    try:
+        _check_spectral_grant(store, profile, digest)
+        linked = {summary.get("akousma_id"), *(value.removeprefix("urn:sfl:akousma:")
+                  for value in summary["logical_ids"] if value.startswith("urn:sfl:akousma:"))}
+        for rid in linked:
+            if rid:
+                _check_spectral_grant(store, {"akousma_id": rid}, digest)
+    except (ValueError, KeyError) as exc:
+        return False, str(exc), [], revoked
+    return True, None, allowed, revoked
 
 
 def export_auditum(
@@ -263,9 +113,10 @@ def export_auditum(
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
     authority: str | None = None,
+    local_only: bool | None = None,
 ) -> dict[str, Any]:
     """Export a canonical stored akousma (+ Rule 7 overlays) as a verified ``.auditum`` archive."""
-    from akousma.auditum_bridge import akousma_to_auditum, auditum_summary_for_index
+    from akousma.auditum_bridge import auditum_summary_for_index
 
     if projection not in VALID_PROJECTIONS:
         raise ValueError(f"projection must be one of {', '.join(VALID_PROJECTIONS)}")
@@ -277,7 +128,10 @@ def export_auditum(
     if record.get("record_kind") == "representation_record":
         raise ValueError("Representation artifacts require the versioned export and current material terms")
 
-    has_audio = _has_resolvable_audio(store, record)
+    allowed, reason = exportable(record)
+    if not allowed:
+        raise ValueError(f"Export refused by current policy: {reason}")
+    has_audio = include_audio and _has_resolvable_audio(store, record)
 
     # Enforce spectral retention before embedding audio bytes.
     if include_audio and has_audio and "oida.spectral" in (record.get("extensions") or {}):
@@ -291,15 +145,9 @@ def export_auditum(
             ) from exc
 
     # Enforce consent and explicit media_release grants on non-full projections with audio.
-    if projection != "full" and include_audio and has_audio:
-        ok_consent, consent_reason = exportable(record)
-        if not ok_consent:
-            raise ValueError(f"Non-full audio export refused: {consent_reason}")
-        if projection == "redacted" and not (media_release_audience or media_release_authority):
-            raise ValueError(
-                "Redacted projection with embedded audio requires explicit "
-                "media_release_audience or media_release_authority (or pass include_audio=False)"
-            )
+    if projection == "redacted" and has_audio and not media_release_audience:
+        raise ValueError("Redacted projection with embedded audio requires explicit "
+                         "media_release_audience (or pass include_audio=False)")
 
     # Enforce covenant metadata hygiene: reject any non-exportable raw covenant prose keys.
     raw_covenant = record.get("covenant")
@@ -310,21 +158,11 @@ def export_auditum(
                 f"Record covenant contains raw prose keys that cannot be exported: {sorted(prohibited_prose)}"
             )
 
-    from akousmata_app.records import _topo_sort_overlays
-
-    raw_overlays = (
-        _topo_sort_overlays(store.list_overlays(akousma_id))
-        if hasattr(store, "list_overlays")
-        else []
-    )
-    sanitized_overlays, overlays_modified = _sanitize_overlays_for_projection(raw_overlays, projection)
-    order_changed = bool(raw_overlays) and (
-        [ov["overlay_id"] for ov in raw_overlays]
-        != [ov["overlay_id"] for ov in store.list_overlays(akousma_id)]
-    )
-
+    # Only a local owner snapshot may keep unprojected disclosures.
+    local_snapshot = (output_path is None if local_only is None else local_only) and projection == "full"
     export_kwargs: dict[str, Any] = {
         "target_projection": projection,
+        "local_only": local_snapshot,
         "include_audio": include_audio,
         "media_release_audience": media_release_audience,
         "media_release_authority": media_release_authority,
@@ -333,34 +171,36 @@ def export_auditum(
         "authority": authority,
     }
 
-    if overlays_modified or order_changed:
-        result = akousma_to_auditum(
-            record,
-            store=store,
-            output_path=output_path,
-            overlays=sanitized_overlays,
-            **export_kwargs,
-        )
-    else:
-        result = store.export_record_as_auditum(
-            akousma_id,
-            output_path=output_path,
-            apply_overlays=True,
-            **export_kwargs,
-        )
+    try:
+        result = store.export_record_as_auditum(akousma_id, output_path=output_path, **export_kwargs)
+    except auditum.AuditumError as exc:
+        raise ValueError(f"Auditum export refused: {exc}") from exc
 
     if isinstance(result, bytes):
         summary = auditum_summary_for_index(result)
         with tempfile.TemporaryDirectory(prefix="akousmata-auditum-exp-") as tmp_str:
             tmp_file = Path(tmp_str) / "exported.auditum"
             tmp_file.write_bytes(result)
-            manifest = load_container(tmp_file).manifest
+            container = load_container(tmp_file)
+            manifest = container.manifest
+            if any(m["status"] == "embedded" for m in manifest["media"]):
+                # This capability is created only on the authoring host, for
+                # exactly the bytes generated under the current consent gate.
+                if local_snapshot and not media_release_audience:
+                    store.approve_auditum_media(summary["archive_sha256"], audience="owner_local", local_snapshot=True)
+                elif media_release_audience:
+                    receipts = [lid for lid, layer in _extract_layers(container).items()
+                                if layer.get("subtype") == "media_release" and any(
+                                    r.get("audience") == media_release_audience and not r.get("revoked")
+                                    for r in layer.get("media_releases", []))]
+                    store.approve_auditum_media(summary["archive_sha256"], audience=media_release_audience,
+                                                receipt_ids=receipts)
         return {
             "contract": AUDITUM_IO_CONTRACT,
             "akousma_id": akousma_id,
             "genesis_id": summary["genesis_id"],
             "projection": summary["projection"],
-            "sha256": hashlib.sha256(result).hexdigest(),
+            "sha256": summary["archive_sha256"],
             "bytes": len(result),
             "manifest": manifest,
             "summary": summary,
@@ -370,14 +210,13 @@ def export_auditum(
     result_path = Path(result)
     summary = auditum_summary_for_index(result_path)
     manifest = load_container(result_path).manifest
-    file_bytes = result_path.read_bytes() if result_path.is_file() else b""
     return {
         "contract": AUDITUM_IO_CONTRACT,
         "akousma_id": akousma_id,
         "genesis_id": summary["genesis_id"],
         "projection": summary["projection"],
-        "sha256": hashlib.sha256(file_bytes).hexdigest() if result_path.is_file() else None,
-        "bytes": len(file_bytes) if result_path.is_file() else None,
+        "sha256": summary["archive_sha256"],
+        "bytes": result_path.stat().st_size if result_path.is_file() else None,
         "manifest": manifest,
         "summary": summary,
         "archive": str(result_path),
@@ -393,10 +232,8 @@ def import_auditum(
 ) -> dict[str, Any]:
     """Verify and ingest any ``.auditum`` archive (SFL profile OR external Tier 0).
 
-    Enforces ``auditum.verify`` fail-closed and monotonic forgetting non-resurrection
-    against ``store.forgetting_receipts()`` before persisting.
+    Verification and policy admission run inside the same store transaction.
     """
-    from akousma.auditum_bridge import auditum_summary_for_index, auditum_to_akousma
 
     if not isinstance(payload_bytes, (bytes, bytearray)) or not payload_bytes:
         raise ValueError("Auditum payload must be non-empty bytes")
@@ -404,61 +241,18 @@ def import_auditum(
     if len(raw) > MAX_AUDITUM_IMPORT_BYTES:
         raise ValueError(f"Auditum archive exceeds maximum size ({MAX_AUDITUM_IMPORT_BYTES} bytes)")
 
-    registry = store._auditum_tombstone_registry() if hasattr(store, "_auditum_tombstone_registry") else None
+    def media_policy(record):
+        digest = (record.get("audio", {}).get("content_hash") or "").removeprefix("sha256:")
+        _check_spectral_grant(store, record, digest)
 
-    with tempfile.TemporaryDirectory(prefix="akousmata-auditum-imp-") as tmp_str:
-        tmp_file = Path(tmp_str) / "incoming.auditum"
-        tmp_file.write_bytes(raw)
-        report = auditum.verify(tmp_file, verify_signatures=verify_signatures, registry=registry)
-        if not report.ok:
-            first = report.errors[0]
-            raise ValueError(f"Invalid Auditum archive [{first.code}]: {first.message}")
-
-    summary_preview = auditum_summary_for_index(
-        raw,
-        verify_signatures=verify_signatures,
-        registry=registry,
-    )
-
-    # Monotonic forgetting non-resurrection check against current forgetting ledger.
-    forgotten_ids = {r["akousma_id"] for r in store.forgetting_receipts()}
-    genesis_id = summary_preview["genesis_id"]
-    if genesis_id in forgotten_ids:
-        raise ValueError(f"Current forgetting ledger refuses resurrection of {genesis_id!r}")
-    if summary_preview.get("akousma_id") and summary_preview["akousma_id"] in forgotten_ids:
-        raise ValueError(
-            f"Current forgetting ledger refuses resurrection of akousma {summary_preview['akousma_id']!r}"
+    try:
+        stored = store.put_auditum(
+            raw, verify_signatures=verify_signatures, import_akousma=import_akousma, media_policy=media_policy,
         )
-    for lid in summary_preview.get("logical_ids") or []:
-        if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
-            aid = lid.removeprefix("urn:sfl:akousma:")
-            if aid in forgotten_ids:
-                raise ValueError(
-                    f"Current forgetting ledger refuses resurrection of logical_id {lid!r}"
-                )
-
-    # Prevent silent overwrite if import_akousma is requested on a conflicting canonical record.
-    if import_akousma and summary_preview.get("is_sfl_akousma"):
-        reconstructed = auditum_to_akousma(raw, verify_signatures=verify_signatures, registry=registry)
-        existing = store.get(reconstructed["akousma_id"])
-        if existing is not None and existing != reconstructed:
-            # Allow idempotent re-import only when canonical identity matches.
-            existing_no_uri = deepcopy(existing)
-            rec_no_uri = deepcopy(reconstructed)
-            if isinstance(existing_no_uri.get("audio"), dict):
-                existing_no_uri["audio"].pop("uri", None)
-            if isinstance(rec_no_uri.get("audio"), dict):
-                rec_no_uri["audio"].pop("uri", None)
-            if existing_no_uri != rec_no_uri:
-                raise ValueError(
-                    f"Canonical identity conflict for akousma {reconstructed['akousma_id']!r}"
-                )
-
-    stored = store.put_auditum(
-        raw,
-        verify_signatures=verify_signatures,
-        import_akousma=import_akousma,
-    )
+    except ValueError as exc:
+        if "forgotten akousma" in str(exc):
+            raise ValueError(f"Current forgetting ledger refuses resurrection. {exc}") from exc
+        raise
     return {
         "contract": AUDITUM_IO_CONTRACT,
         "imported": True,
@@ -472,22 +266,6 @@ def import_auditum(
         "archive_sha256": stored["archive_sha256"],
         "summary": stored,
     }
-
-
-def _resolve_stored_archive_path(store, summary: dict[str, Any]) -> Path:
-    archive_rel = summary.get("archive_path")
-    if not isinstance(archive_rel, str) or not archive_rel:
-        raise KeyError("Stored .auditum archive path is missing")
-    auditum_root = store.auditum_dir.resolve()
-    full = (Path(store.root) / archive_rel).resolve()
-    if not full.is_relative_to(auditum_root) or full.is_symlink() or not full.is_file():
-        raise KeyError("Stored .auditum archive is missing or unsafe")
-    expected_sha = summary.get("archive_sha256")
-    if isinstance(expected_sha, str) and expected_sha:
-        actual_sha = hashlib.sha256(full.read_bytes()).hexdigest()
-        if actual_sha != expected_sha:
-            raise ValueError("Stored .auditum archive failed SHA-256 integrity verification")
-    return full
 
 
 def resolve_auditum_media(
@@ -509,12 +287,7 @@ def resolve_auditum_media(
     if not _MEDIA_ID_RE.match(media_id):
         raise ValueError(f"Invalid media_id: {media_id!r}")
 
-    summary = store.get_auditum(genesis_id)
-    if summary is None:
-        raise KeyError(f"auditum not found: {genesis_id}")
-
-    archive_path = _resolve_stored_archive_path(store, summary)
-    container = load_container(archive_path)
+    summary, archive_path, container, layers, _ = store.verified_auditum(genesis_id)
     manifest = container.manifest
 
     media_entry = next(
@@ -536,27 +309,16 @@ def resolve_auditum_media(
         raise ValueError(f"media {media_id!r} is not playable embedded media")
 
     media_sha = media_entry["sha256"]
-    layers = _extract_layers(container)
-
-    allowed, denial_reason, active_audiences, revoked_audiences = _evaluate_media_release_status(
-        manifest,
-        layers,
-        media_sha,
-        audience=audience,
-        now_utc=now_utc,
+    allowed, denial_reason, active_audiences, revoked_audiences = _playback_policy(
+        store, summary, layers, media_sha, audience=audience, now_utc=now_utc,
     )
     if not allowed:
         raise PermissionError(denial_reason or "Media playback refused by release policy")
 
-    # Enforce local spectral derivative grant if linked to a spectral-retained akousma.
-    try:
-        _check_spectral_grant(store, summary.get("akousma_id"))
-    except ValueError as exc:
-        raise PermissionError(str(exc)) from exc
-
-    media_slice = auditum.locate_media_slice(archive_path, media_sha)
-    if media_slice is None:
-        raise KeyError(f"Embedded media slice for {media_id!r} not found in archive")
+    entry = container.zip_entries[media_entry["path"]]
+    media_slice = auditum.MediaSlice(path=entry.name, data_start=entry.data_offset,
+                                     data_end=entry.data_offset + entry.uncomp_size,
+                                     bytes=entry.uncomp_size, aligned_64=entry.aligned_64)
     declared_bytes = media_entry.get("bytes")
     if isinstance(declared_bytes, int) and media_slice.bytes != declared_bytes:
         raise ValueError("Embedded media slice length disagrees with manifest")
@@ -609,14 +371,11 @@ def inspect_auditum(store, genesis_id: str) -> dict[str, Any] | None:
     """Inspect a stored ``.auditum`` archive: manifest, profiles, layers, disclosures, media."""
     if not _GENESIS_ID_RE.match(genesis_id):
         raise ValueError(f"Invalid genesis_id: {genesis_id!r}")
-    summary = store.get_auditum(genesis_id)
-    if summary is None:
+    try:
+        summary, _, container, layers, disclosures = store.verified_auditum(genesis_id)
+    except KeyError:
         return None
-    archive_path = _resolve_stored_archive_path(store, summary)
-    container = load_container(archive_path)
     manifest = container.manifest
-    layers = _extract_layers(container)
-    disclosures = _extract_disclosures(container)
 
     layer_views: list[dict[str, Any]] = []
     for lid, layer in sorted(
@@ -659,15 +418,9 @@ def inspect_auditum(store, genesis_id: str) -> dict[str, Any] | None:
         active_audiences: list[str] = []
         revoked_audiences: list[str] = []
         if entry.get("status") == "embedded" and isinstance(entry.get("sha256"), str):
-            playable, denial_reason, active_audiences, revoked_audiences = _evaluate_media_release_status(
-                manifest, layers, entry["sha256"]
+            playable, denial_reason, active_audiences, revoked_audiences = _playback_policy(
+                store, summary, layers, entry["sha256"]
             )
-            if playable:
-                try:
-                    _check_spectral_grant(store, summary.get("akousma_id"))
-                except ValueError as exc:
-                    playable = False
-                    denial_reason = str(exc)
         elif entry.get("status") == "ephemeral_local":
             denial_reason = "ephemeral_local media is never served or exported"
         item["playable"] = playable

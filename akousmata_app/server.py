@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -22,7 +23,7 @@ from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Reques
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from akousmata_app import AKOUSMATA_CONTRACT, __version__, circuits, constellations, exports, graph, publication, records, research, similar, watcher, wiki
 from akousmata_app.llm import validate_http_url
@@ -767,7 +768,7 @@ def audio(akousma_id: str):
 def tags() -> dict[str, Any]:
     store = _store()
     try:
-        return {"tags": store.tags() if hasattr(store, "tags") else []}
+        return {"tags": records.effective_tags(store)}
     finally:
         store.close()
 
@@ -990,23 +991,33 @@ def _poll_changed_records(cursor_at: str, cursor_id: str, limit: int = 50) -> li
         store.close()
 
 
+def _poll_change_sequence(sequence):
+    with open_store() as store:
+        if sequence is None:
+            return store.change_sequence(), []
+        changes = store.changes_since(sequence, limit=50)
+        updates = []
+        for change in changes:
+            sequence = change["sequence"]
+            if change["event"] in ("record", "overlay"):
+                record = store.effective_record(change["akousma_id"])
+                if record:
+                    updates.append(records.card(record))
+        return sequence, updates
+
+
 @app.get("/api/events")
 async def change_events() -> StreamingResponse:
     async def stream():
-        cursor_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        cursor_id = ""
+        sequence, _ = await asyncio.to_thread(_poll_change_sequence, None)
         while True:
             await asyncio.sleep(2.0)
             try:
-                fresh = await asyncio.to_thread(_poll_changed_records, cursor_at, cursor_id, 50)
+                sequence, updates = await asyncio.to_thread(_poll_change_sequence, sequence)
             except Exception:
                 continue
-            for record in fresh:
-                rec_at = str(record.get("created_at") or cursor_at)
-                rec_id = str(record.get("akousma_id") or "")
-                if (rec_at, rec_id) > (cursor_at, cursor_id):
-                    cursor_at, cursor_id = rec_at, rec_id
-                yield f"data: {json.dumps(records.card(record), ensure_ascii=False)}\n\n"
+            for card in updates:
+                yield f"data: {json.dumps(card, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -1759,11 +1770,12 @@ def bundle_import(body: dict[str, Any]):
 
 
 class AuditumExportBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     akousma_id: str = Field(min_length=1, max_length=256)
     projection: str = Field(default="full", max_length=32)
-    include_audio: bool | None = None
+    include_audio: StrictBool = Field(default_factory=lambda data: data["projection"] == "full")
+    local_only: StrictBool = True
     media_release_audience: str | None = Field(default=None, max_length=256)
     media_release_authority: str | None = Field(default=None, max_length=512)
     media_release_basis: str | None = Field(default=None, max_length=512)
@@ -1778,11 +1790,10 @@ def _parse_byte_range(header_value: str, total_size: int) -> tuple[int, int] | N
     raw = header_value.strip()
     if not raw.lower().startswith("bytes="):
         return None
-    spec = raw[6:].strip()
-    if "," in spec or "-" not in spec:
+    spec = raw[6:]
+    if not re.fullmatch(r"(?:[0-9]+-[0-9]*|-[0-9]+)", spec):
         return None
     start_s, end_s = spec.split("-", 1)
-    start_s, end_s = start_s.strip(), end_s.strip()
     try:
         if not start_s:
             suffix = int(end_s)
@@ -1817,18 +1828,14 @@ def auditum_export(body: AuditumExportBody) -> dict[str, Any]:
     import base64
     from akousmata_app.auditum_io import export_auditum
 
-    include_audio = (
-        body.include_audio
-        if body.include_audio is not None
-        else (body.projection == "full")
-    )
     try:
         with open_store() as store:
             result = export_auditum(
                 store,
                 body.akousma_id,
                 projection=body.projection,
-                include_audio=include_audio,
+                include_audio=body.include_audio,
+                local_only=body.local_only,
                 media_release_audience=body.media_release_audience,
                 media_release_authority=body.media_release_authority,
                 media_release_basis=body.media_release_basis,
@@ -1848,8 +1855,8 @@ def auditum_export(body: AuditumExportBody) -> dict[str, Any]:
 @app.post("/api/auditum/import")
 async def auditum_import(
     request: Request,
-    verify_signatures: bool = Query(default=False),
-    import_akousma: bool = Query(default=False),
+    verify_signatures: bool | None = Query(default=None),
+    import_akousma: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     import base64
     from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES, import_auditum
@@ -1867,8 +1874,17 @@ async def auditum_import(
             raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
 
     try:
+        for key in ("verify_signatures", "import_akousma"):
+            if len(request.query_params.getlist(key)) > 1:
+                raise ValueError(f"Duplicate {key} option")
         if content_type == "application/json" or not content_type:
-            parsed = json.loads(raw_body.decode("utf-8"))
+            def unique_fields(pairs):
+                fields = dict(pairs)
+                if len(fields) != len(pairs):
+                    raise ValueError("Duplicate JSON fields")
+                return fields
+
+            parsed = json.loads(raw_body.decode("utf-8"), object_pairs_hook=unique_fields)
             if not isinstance(parsed, dict) or not isinstance(parsed.get("archive_base64"), str):
                 raise ValueError("Expected JSON object carrying archive_base64")
             unknown_keys = set(parsed) - {"archive_base64", "verify_signatures", "import_akousma"}
@@ -1878,15 +1894,26 @@ async def auditum_import(
             if len(b64) > MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4:
                 raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
             payload = base64.b64decode(b64, validate=True)
-            verify_sigs = bool(parsed.get("verify_signatures", verify_signatures))
-            do_import_akousma = bool(parsed.get("import_akousma", import_akousma))
+            def option(name, query):
+                if name not in parsed:
+                    return query is True
+                if type(parsed[name]) is not bool:
+                    raise ValueError(f"{name} must be a JSON boolean")
+                if query is not None and parsed[name] != query:
+                    raise ValueError(f"Conflicting {name} options")
+                return parsed[name]
+
+            verify_sigs = option("verify_signatures", verify_signatures)
+            do_import_akousma = option("import_akousma", import_akousma)
         elif content_type in ("application/vnd.auditum+zip", "application/octet-stream"):
             payload = bytes(raw_body)
-            verify_sigs = verify_signatures
-            do_import_akousma = import_akousma
+            verify_sigs = verify_signatures is True
+            do_import_akousma = import_akousma is True
         else:
             raise ValueError(f"Unsupported Content-Type for Auditum import: {content_type}")
 
+        if len(payload) > MAX_AUDITUM_IMPORT_BYTES:
+            raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
         with open_store() as store:
             return import_auditum(
                 store,
@@ -1896,6 +1923,8 @@ async def auditum_import(
             )
     except HTTPException:
         raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1966,8 +1995,8 @@ def auditum_media(
         "X-Auditum-Media-Aligned-64": "true" if resolved["aligned_64"] else "false",
     }
     range_header = request.headers.get("range")
-    if range_header:
-        parsed_range = _parse_byte_range(range_header, total)
+    if range_header is not None:
+        parsed_range = _parse_byte_range(range_header, total) if len(request.headers.getlist("range")) == 1 else None
         if parsed_range is None:
             return Response(
                 status_code=416,

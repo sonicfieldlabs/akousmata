@@ -34,7 +34,7 @@ dependencies = [
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:848df088c3246de24b27984ecc97fb9a3d26ed806348b6f68b1c9372b7393c26" },
+    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:7ab98e29ba1c888f78c7da111382ee647aa1bbc77fe9edf3e48c4104d6298310" },
 ]
 
 [package.metadata]
@@ -131,7 +131,7 @@ name = "auditum"
 version = "0.1.0"
 source = { path = "vendor/auditum-0.1.0-py3-none-any.whl" }
 wheels = [
-    { filename = "auditum-0.1.0-py3-none-any.whl", hash = "sha256:d8129a29fe0565a571bd6142521ddcb14c0d61ecbf5aa4ee672f24c42f79977b" },
+    { filename = "auditum-0.1.0-py3-none-any.whl", hash = "sha256:7d5a4271f9d8e8ebc0e4c3f8d7b13b2870c061a59d9dedf6286a79ae56f8a9dc" },
 ]
 
 [package.metadata]
