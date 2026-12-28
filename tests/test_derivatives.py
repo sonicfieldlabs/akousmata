@@ -1,11 +1,20 @@
 # Fixture copies from sonicfieldlabs/earworm at c35bf9f6ad021d4aae7944840389ed6b64c6c844.
 # Their MPL-2.0 license is retained in fixtures/earworm/LICENSE.
+import hashlib
 import io
+import json
+import time
+from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile as sf
+from akousma import AkousmataStore, new_akousma
 
+from akousmata_app import derivatives, watcher
 from akousmata_app.derivatives import inspect_numeric, retain_numeric, resolve_numeric
+from akousmata_app.records import resolve_audio_path
+from akousmata_app.spectral_store import SpectralStore
 
 
 def encoded(values):
@@ -60,10 +69,6 @@ def test_hostile_header_rejected_before_array_load(monkeypatch):
 
 
 def test_record_grant_required_and_expiry_is_checked(tmp_path):
-    import json
-    import time
-    from pathlib import Path
-    from akousma import AkousmataStore
     from akousmata_app.derivatives import grant_derivatives, read_derivative
     root = Path(__file__).parent / 'fixtures/earworm'
     record = json.loads((root / 'evolution/research.json').read_text())
@@ -107,10 +112,6 @@ def test_record_grant_required_and_expiry_is_checked(tmp_path):
 
 
 def test_publication_rollback_and_crash_recovery(tmp_path):
-    import json
-    import time
-    from pathlib import Path
-    from akousma import AkousmataStore
     from akousmata_app.derivatives import publish_bundle, recover_derivatives, read_derivative
     root = Path(__file__).parent / 'fixtures/earworm'
     record = json.loads((root / 'evolution/research.json').read_text())
@@ -145,7 +146,6 @@ def test_publication_rollback_and_crash_recovery(tmp_path):
 
 
 def test_open_store_recovers_only_what_an_interrupted_publication_left(tmp_path, monkeypatch):
-    import akousmata_app.derivatives as derivatives
     from akousmata_app.paths import open_store, spectral_recovery_pending
 
     calls = []
@@ -170,10 +170,7 @@ def test_open_store_recovers_only_what_an_interrupted_publication_left(tmp_path,
 
 
 def test_top_level_covenant_change_invalidates_derivative_grant(tmp_path):
-    import json
-    import time
-    from pathlib import Path
-    from akousma import AkousmataStore, covenant as build_covenant
+    from akousma import covenant as build_covenant
     from akousmata_app.derivatives import grant_derivatives, read_derivative
 
     root = Path(__file__).parent / 'fixtures/earworm'
@@ -203,3 +200,162 @@ def test_top_level_covenant_change_invalidates_derivative_grant(tmp_path):
                   resolve_object=lambda ref: metadata, resolve_representation=lambda ref: bundle)
         with pytest.raises(ValueError, match='stale'):
             read_derivative(store, record['akousma_id'], 'view:1')
+        assert derivatives.reconcile_derivatives(store)['removed_objects'] == 1
+
+
+def _retained_pair(store, *, legacy=True, with_covenant=True):
+    """Seed a temporary store with both grant-owned object types."""
+    source = io.BytesIO()
+    sf.write(source, np.zeros(48000), 48000, format="WAV")
+    uri = store.put_audio(source.getvalue())
+    source_hash = hashlib.sha256(source.getvalue()).hexdigest()
+    record = new_akousma(
+        audio={"asset_id": source_hash, "uri": uri, "content_hash": source_hash},
+        originating_app="oida",
+        covenant={"id": "river/1"} if with_covenant else None,
+    )
+    rid = record["akousma_id"]
+    record["schema_version"] = "1.8.0"
+    record["provenance"]["consent_status"] = "owned"
+    bundle = json.loads((Path(__file__).parent / "fixtures/earworm/spectral/bundle.json").read_text())
+    bundle.update(record_ref=rid, subject_ref=source_hash)
+    meta = retain_numeric(store.root, encoded(np.ones((2, 2), dtype=np.complex64)))
+    bundle["views"][0].update({k: v for k, v in meta.items() if k != "content_type"})
+    policy = {"memory": "record_audio", "covenant": None}
+    record["extensions"] = {"oida.spectral": bundle, "oida.native-policy": policy}
+    store.put(record, supported_versions=["1.8.0"], resolve_object=lambda ref: meta,
+              resolve_representation=lambda ref: bundle)
+    if legacy:
+        # Reproduce the old schema and its digest independently of the current writer.
+        old = dict(bundle=bundle, consent="owned", covenant=None, native_policy=policy)
+        digest = hashlib.sha256(json.dumps(old, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        store.conn.execute("""CREATE TABLE akousmata_derivative_grants (
+            record_id TEXT PRIMARY KEY, bundle_digest TEXT NOT NULL,
+            expires_at REAL NOT NULL, state TEXT NOT NULL)""")
+        store.conn.execute("""CREATE TABLE akousmata_derivative_objects (
+            record_id TEXT NOT NULL, object_ref TEXT NOT NULL, PRIMARY KEY(record_id, object_ref))""")
+        store.conn.execute("INSERT INTO akousmata_derivative_grants VALUES (?, ?, ?, 'granted')",
+                           (rid, digest, time.time() + 300))
+        store.conn.executemany("INSERT INTO akousmata_derivative_objects VALUES (?, ?)",
+                               [(rid, uri), (rid, meta["object_ref"])])
+        store.conn.commit()
+    else:
+        derivatives.grant_derivatives(store, rid, memory="record_audio", derivatives_permitted=True,
+                                      expires_at=time.time() + 300)
+    return record, store.resolve_uri(uri), store.objects_dir / (meta["sha256"] + ".npy")
+
+
+def test_legacy_grant_survives_watcher_without_conferring_access(tmp_path, monkeypatch):
+    monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path))
+    monkeypatch.setattr(watcher, "_STATE", watcher.status())
+    with AkousmataStore(tmp_path) as store:
+        record, wav, npy = _retained_pair(store)
+        rid = record["akousma_id"]
+        original = (wav.read_bytes(), npy.read_bytes())
+        old = store.conn.execute("SELECT * FROM akousmata_derivative_grants").fetchone()
+        with pytest.raises(ValueError, match="reauthorization"):
+            derivatives.read_derivative(store, rid, "view:1")
+        assert resolve_audio_path(store, record) is None
+    for _ in range(2):
+        watcher.run_once()
+        assert watcher.status()["derivative_grants_pending_review"] == 1
+        assert (wav.read_bytes(), npy.read_bytes()) == original
+    with AkousmataStore(tmp_path) as store:
+        grant = store.conn.execute("SELECT * FROM akousmata_derivative_grants").fetchone()
+        assert grant["state"] == "reauthorization_required"
+        assert grant["bundle_digest"] == old["bundle_digest"]
+        assert grant["expires_at"] == old["expires_at"]
+        with pytest.raises(ValueError, match="reauthorization"):
+            derivatives.list_derivatives(store, rid)
+        assert resolve_audio_path(store, record) is None
+        derivatives.grant_derivatives(store, rid, memory="record_audio", derivatives_permitted=True,
+                                      expires_at=grant["expires_at"])
+        assert derivatives.read_derivative(store, rid, "view:1") == original[1]
+        assert resolve_audio_path(store, record) == wav
+    watcher.run_once()
+    assert watcher.status()["derivative_grants_pending_review"] == 0
+    assert (wav.read_bytes(), npy.read_bytes()) == original
+
+
+def test_legacy_denial_cannot_be_undone_by_removing_covenant_before_watcher(tmp_path):
+    with SpectralStore(tmp_path) as store:
+        record, wav, npy = _retained_pair(store)
+        assert resolve_audio_path(store, record) is None
+        assert not store.conn.in_transaction
+    with SpectralStore(tmp_path) as store:
+        del record["covenant"]
+        store.put(record)
+        assert resolve_audio_path(store, record) is None
+        with pytest.raises(ValueError, match="stale"):
+            derivatives.read_derivative(store, record["akousma_id"], "view:1")
+        derivatives.recover_derivatives(store)
+        assert not wav.exists() and not npy.exists()
+
+
+def test_legacy_review_respects_outer_transaction(tmp_path):
+    with AkousmataStore(tmp_path) as store:
+        record, _, _ = _retained_pair(store)
+        store.conn.execute("BEGIN")
+        assert resolve_audio_path(store, record) is None
+        assert store.conn.in_transaction
+        store.conn.rollback()
+        assert store.conn.execute("SELECT state FROM akousmata_derivative_grants").fetchone()[0] == "granted"
+
+
+@pytest.mark.parametrize("change", ["revoked", "expired", "forgotten", "consent", "covenant", "removed"])
+def test_legacy_retention_ends_on_actual_policy_change(tmp_path, change):
+    with SpectralStore(tmp_path) as store:
+        record, wav, npy = _retained_pair(store)
+        rid = record["akousma_id"]
+        assert derivatives.recover_derivatives(store)["reauthorization_required"] == 1
+        if change == "revoked":
+            derivatives.revoke_derivatives(store, rid)
+        elif change == "expired":
+            store.conn.execute("UPDATE akousmata_derivative_grants SET expires_at=0")
+            store.conn.commit()
+        elif change == "forgotten":
+            store.forget_with_receipt(rid)
+        else:
+            if change == "consent":
+                record["provenance"]["consent_status"] = "restricted"
+            elif change == "covenant":
+                record["covenant"]["id"] = "river/2"
+            else:
+                del record["covenant"]
+            store.put(record)
+        assert derivatives.reconcile_derivatives(store)["reauthorization_required"] == 0
+        assert not wav.exists() and not npy.exists()
+        with pytest.raises(ValueError):
+            derivatives.read_derivative(store, rid, "view:1")
+
+
+@pytest.mark.parametrize("change", ["consent", "expired", "revoked", "unknown_digest"])
+def test_upgrade_only_preserves_a_matching_unexpired_legacy_policy(tmp_path, change):
+    with SpectralStore(tmp_path) as store:
+        record, wav, npy = _retained_pair(store)
+        if change == "consent":
+            # Still an allowed label, but no longer the one for which the grant was issued.
+            record["provenance"]["consent_status"] = "licensed"
+            store.put(record)
+        elif change == "expired":
+            store.conn.execute("UPDATE akousmata_derivative_grants SET expires_at=0")
+        elif change == "revoked":
+            store.conn.execute("UPDATE akousmata_derivative_grants SET state='revoked'")
+        else:
+            store.conn.execute("UPDATE akousmata_derivative_grants SET bundle_digest=?", ("0" * 64,))
+        store.conn.commit()
+        assert derivatives.recover_derivatives(store)["reauthorization_required"] == 0
+        assert not wav.exists() and not npy.exists()
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_adding_covenant_after_known_absence_revokes_retention(tmp_path, legacy):
+    with SpectralStore(tmp_path) as store:
+        record, wav, npy = _retained_pair(store, legacy=legacy, with_covenant=False)
+        if legacy:
+            assert derivatives.recover_derivatives(store)["reauthorization_required"] == 0
+        assert derivatives.read_derivative(store, record["akousma_id"], "view:1") == npy.read_bytes()
+        record["covenant"] = {"id": "new/1"}
+        store.put(record)
+        assert derivatives.reconcile_derivatives(store)["reauthorization_required"] == 0
+        assert not wav.exists() and not npy.exists()

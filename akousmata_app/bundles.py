@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import hashlib
+import io
 import json
 from pathlib import Path
 import secrets
@@ -23,7 +24,6 @@ _COVENANT_METADATA_KEYS = (
     "rules_applied",
     "withheld",
     "commitments",
-    "note",
 )
 _WITHHELD_METADATA_KEYS = ("rule", "subject", "count")
 
@@ -148,7 +148,17 @@ def export_bundle(store, ids, *, disclosure="private"):
     errors = bundle_manifest_errors(manifest)
     if errors:
         raise ValueError("; ".join(errors))
-    if sum(map(len, payloads.values())) > MAX_BYTES:
+    manifest_bytes = encoded(manifest)
+    if len(manifest_bytes) + sum(map(len, payloads.values())) > MAX_BYTES:
+        raise ValueError("Bundle exceeds 32 MiB")
+    # Include the central directory and compression overhead before publishing.
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", manifest_bytes)
+        for name, data in payloads.items():
+            archive.writestr(name, data)
+    packed_bytes = packed.getvalue()
+    if len(packed_bytes) > MAX_BYTES:
         raise ValueError("Bundle exceeds 32 MiB")
     # Recheck current consent and content after projection, before publication.
     for rid, old in originals.items():
@@ -161,16 +171,12 @@ def export_bundle(store, ids, *, disclosure="private"):
     root = store_root() / "exports"
     root.mkdir(parents=True, exist_ok=True)
     path = root / ("bundle-" + secrets.token_hex(12) + ".zip")
-    with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", encoded(manifest))
-        for name, data in payloads.items():
-            archive.writestr(name, data)
-    return dict(manifest=manifest, archive=str(path), sha256=digest(path.read_bytes()))
+    with path.open("xb") as output:
+        output.write(packed_bytes)
+    return dict(manifest=manifest, archive=str(path), sha256=digest(packed_bytes))
 
 
 def _inspect_bundle(data):
-    import io
-
     if not isinstance(data, bytes) or len(data) > MAX_BYTES:
         raise ValueError("Bundle exceeds 32 MiB")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:

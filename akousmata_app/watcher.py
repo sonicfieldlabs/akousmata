@@ -22,6 +22,7 @@ _STATE: dict[str, Any] = {
     "last_lint_at": None,
     "last_lint_issues": None,
     "last_error": None,
+    "derivative_grants_pending_review": 0,
     "cursor": {"created_at": _EPOCH, "akousma_id": ""},
     "dead_letter": [],
 }
@@ -146,10 +147,11 @@ def run_once(*, lint: bool = False, batch_size: int = 100, blocking: bool = True
             store = open_store()
             try:
                 from akousmata_app.derivatives import recover_derivatives
-                recover_derivatives(store)
+                recovery = recover_derivatives(store)
                 from akousmata_app.research import proposals
                 pending_research = proposals.reconcile(store, limit=min(100, max(1, batch_size)))
                 with _LOCK:
+                    _STATE["derivative_grants_pending_review"] = recovery["reauthorization_required"]
                     _STATE["research_pending"] = pending_research
                     _STATE["last_research_reconcile_at"] = _now()
                 while True:
