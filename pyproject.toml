@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-    "auditum>=0.1.0",
+    "auditum>=0.2.0",
     "akousma>=0.12.0",
     "akouo-contract>=0.13.2",
     "numpy>=1.26",
@@ -34,7 +34,7 @@ akousmata = "akousmata_app.server:main"
 
 [tool.uv.sources]
 akouo-contract = { path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" }
-auditum = { path = "vendor/auditum-0.1.0-py3-none-any.whl" }
+auditum = { path = "vendor/auditum-0.2.0-py3-none-any.whl" }
 akousma = { path = "vendor/akousma-0.12.0-py3-none-any.whl" }
 
 [build-system]

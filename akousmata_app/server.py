@@ -1065,6 +1065,21 @@ def get_constellation(constellation_id: str) -> dict[str, Any]:
         store.close()
 
 
+@app.get("/api/constellations/{constellation_id}/auditum-collection")
+def get_constellation_auditum_collection(constellation_id: str) -> dict[str, Any]:
+    item = constellations.get(constellation_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"constellation not found: {constellation_id}")
+    store = _store()
+    try:
+        try:
+            return {"collection": constellations.export_auditum_collection(store, item)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        store.close()
+
+
 @app.patch("/api/constellations/{constellation_id}")
 def patch_constellation(constellation_id: str, body: ConstellationPatch) -> dict[str, Any]:
     try:
@@ -1115,6 +1130,20 @@ def get_similar(akousma_id: str, limit: int = 10) -> dict[str, Any]:
     try:
         try:
             return {"similar": similar.similar(store, akousma_id, limit=limit)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        store.close()
+
+
+@app.get("/api/auditum/{genesis_id}/similar")
+def get_similar_auditum(genesis_id: str, limit: int = 10) -> dict[str, Any]:
+    store = _store()
+    try:
+        try:
+            return {"similar": similar.similar_auditum(store, genesis_id, limit=limit)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     finally:

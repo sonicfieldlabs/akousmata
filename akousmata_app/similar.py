@@ -185,3 +185,102 @@ def similar(store, akousma_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
 
     scored.sort(key=lambda item: -item["score"])
     return scored[: max(1, min(limit, 50))]
+
+
+def similar_auditum(store, genesis_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    """Model-free acoustic kinship for an indexed .auditum archive over standardized float32 embeddings.
+
+    Compares same-space `features/sha256/*.f32` embeddings across all indexed
+    `.auditum` archives (including third-party Core archives) and any canonical
+    akousma records sharing the exact same canonical embedding space digest.
+    Never calls a model or compares across mismatched embedding spaces.
+    """
+    import tempfile
+    from pathlib import Path
+    import auditum
+
+    def _extract_from_bytes(raw: bytes):
+        with tempfile.TemporaryDirectory(prefix="akousmata-emb-") as td:
+            p = Path(td) / "a.auditum"
+            p.write_bytes(raw)
+            return auditum.extract_embeddings(p)
+
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", genesis_id):
+        raise ValueError(f"Invalid genesis_id: {genesis_id}")
+    origin_summary = store.get_auditum(genesis_id)
+    if origin_summary is None:
+        raise KeyError(f"auditum archive not found: {genesis_id}")
+    origin_bytes = store.read_auditum_bytes(genesis_id)
+    if not origin_bytes:
+        raise KeyError(f"auditum archive bytes unavailable: {genesis_id}")
+
+    origin_embs = _extract_from_bytes(origin_bytes)
+    if not origin_embs:
+        return []
+
+    scored: list[dict[str, Any]] = []
+    seen_ids: set[str] = {genesis_id}
+
+    # 1. Compare against all other indexed .auditum archives
+    for entry in store.list_auditums(limit=500):
+        cand_gid = entry.get("genesis_id")
+        if not cand_gid or cand_gid in seen_ids:
+            continue
+        try:
+            cand_bytes = store.read_auditum_bytes(cand_gid)
+            cand_embs = _extract_from_bytes(cand_bytes) if cand_bytes else []
+        except Exception:
+            continue
+        best: tuple[float, Any] | None = None
+        for oe in origin_embs:
+            for ce in cand_embs:
+                cos = auditum.compare_embeddings(oe, ce)
+                if cos is not None and (best is None or cos > best[0]):
+                    best = (cos, ce)
+        if best is not None and best[0] > 0.2:
+            cos, matched = best
+            seen_ids.add(cand_gid)
+            scored.append({
+                "kind": "auditum",
+                "genesis_id": cand_gid,
+                "akousma_id": entry.get("akousma_id"),
+                "subject": entry.get("subject"),
+                "score": round(max(0.0, min(1.0, cos)), 4),
+                "basis": [
+                    f"auditum float32 embedding cosine {cos:.3f} ({matched.space['model']}, {matched.space['dimensions']}d)"
+                ],
+            })
+
+    # 2. Also compare against canonical akousma records carrying matching space embeddings
+    origin_akousma_id = origin_summary.get("akousma_id")
+    for item in _corpus(store):
+        rec = item["record"]
+        aid = rec["akousma_id"]
+        if aid == origin_akousma_id:
+            continue
+        emb = item["embedding"]
+        if emb is None:
+            continue
+        rec_space_id, rec_vec = emb
+        best_cos: float | None = None
+        matched_model: str | None = None
+        for oe in origin_embs:
+            if oe.space_id == rec_space_id and oe.space.get("metric") == "cosine":
+                cos = auditum.cosine_similarity(oe.vector, rec_vec)
+                if cos is not None and (best_cos is None or cos > best_cos):
+                    best_cos = cos
+                    matched_model = oe.space["model"]
+        if best_cos is not None and best_cos > 0.2:
+            scored.append({
+                "kind": "akousma",
+                "genesis_id": None,
+                "akousma_id": aid,
+                "subject": summary_line(rec),
+                "score": round(max(0.0, min(1.0, best_cos)), 4),
+                "basis": [
+                    f"canonical embedding cosine {best_cos:.3f} ({matched_model}, {len(rec_vec)}d)"
+                ],
+            })
+
+    scored.sort(key=lambda item: -item["score"])
+    return scored[: max(1, min(limit, 50))]

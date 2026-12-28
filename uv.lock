@@ -34,12 +34,12 @@ dependencies = [
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:5140605a5fd96c54581f54c835a8985c1028a88d087b6a97325987db423201a4" },
+    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:36a6840ea18dc2a6edc17f2f4b9609d94e83712e34f079c094cb9b7144f19391" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "auditum", specifier = ">=0.1.0" },
+    { name = "auditum", specifier = ">=0.2.0" },
     { name = "jsonschema", specifier = ">=4.22" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "referencing", specifier = ">=0.35" },
@@ -73,7 +73,7 @@ dev = [
 requires-dist = [
     { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
     { name = "akousma", path = "vendor/akousma-0.12.0-py3-none-any.whl" },
-    { name = "auditum", path = "vendor/auditum-0.1.0-py3-none-any.whl" },
+    { name = "auditum", path = "vendor/auditum-0.2.0-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
@@ -128,10 +128,10 @@ wheels = [
 
 [[package]]
 name = "auditum"
-version = "0.1.0"
-source = { path = "vendor/auditum-0.1.0-py3-none-any.whl" }
+version = "0.2.0"
+source = { path = "vendor/auditum-0.2.0-py3-none-any.whl" }
 wheels = [
-    { filename = "auditum-0.1.0-py3-none-any.whl", hash = "sha256:7d5a4271f9d8e8ebc0e4c3f8d7b13b2870c061a59d9dedf6286a79ae56f8a9dc" },
+    { filename = "auditum-0.2.0-py3-none-any.whl", hash = "sha256:a1b2f55488f19b54f0d6d987647ebdccba2af5634b677096db7ff38f62caf240" },
 ]
 
 [package.metadata]

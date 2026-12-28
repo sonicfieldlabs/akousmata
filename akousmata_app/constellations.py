@@ -143,3 +143,87 @@ def resolve(store, constellation: dict[str, Any]) -> dict[str, Any]:
         playable += 1 if entry["playable"] else 0
         members.append(entry)
     return {**constellation, "members": members, "playable_count": playable}
+
+
+def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str, Any]:
+    """Export a constellation as a validated Tier 2 ``auditum.collection/1`` document.
+
+    Preserves walk order and surfaces forgotten/removed members honestly via
+    ``status: "forgotten"`` + ``absence_reason`` under ``missing_member_policy: "surface_absence"``.
+    """
+    import hashlib
+    import tempfile
+    from pathlib import Path
+    import auditum
+    from akousma.auditum_bridge import akousma_to_auditum
+
+    members: list[dict[str, Any]] = []
+    indexed_by_akm: dict[str, dict[str, Any]] = {}
+    for entry in store.list_auditums(limit=1000):
+        aid = entry.get("akousma_id")
+        if isinstance(aid, str) and aid:
+            indexed_by_akm[aid] = entry
+
+    for akousma_id in constellation.get("akousma_ids") or []:
+        logical_urn = f"urn:sfl:akousma:{akousma_id}"
+        record = store.get(akousma_id)
+        if record is None:
+            placeholder_hex = hashlib.sha256(f"forgotten:{akousma_id}".encode("utf-8")).hexdigest()
+            members.append({
+                "genesis_id": f"sha256:{placeholder_hex}",
+                "status": "forgotten",
+                "absence_reason": "Memory forgotten or no longer present in the local store.",
+                "logical_ids": [logical_urn],
+                "role": "constellation_member",
+            })
+            continue
+
+        indexed = indexed_by_akm.get(akousma_id)
+        if indexed and indexed.get("genesis_id") and indexed.get("head_ids"):
+            gid = indexed["genesis_id"]
+            heads = list(indexed["head_ids"])
+        else:
+            # Derive deterministic genesis_id & head_ids via a lightweight metadata-only snapshot
+            with tempfile.TemporaryDirectory(prefix="akousmata-con-") as td:
+                snap = Path(td) / "member.auditum"
+                akousma_to_auditum(
+                    record,
+                    store=store,
+                    output_path=snap,
+                    target_projection="absent",
+                    include_audio=False,
+                    include_markdown=False,
+                )
+                rep = auditum.verify(snap)
+            rep.raise_if_invalid()
+            gid = rep.manifest["genesis_id"]
+            heads = list(rep.manifest["head_ids"])
+
+        m_entry: dict[str, Any] = {
+            "genesis_id": gid,
+            "status": "present",
+            "head_ids": heads,
+            "logical_ids": [logical_urn],
+            "role": "constellation_member",
+        }
+        dur = (record.get("audio") or {}).get("duration_seconds")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+            m_entry["duration_ms"] = round(float(dur) * 1000.0, 3)
+        members.append(m_entry)
+
+    if not members:
+        raise ValueError("Cannot export an empty constellation as auditum.collection/1")
+
+    doc: dict[str, Any] = {
+        "schema": "auditum.collection/1",
+        "collection_id": constellation["id"],
+        "collection_kind": "constellation",
+        "missing_member_policy": "surface_absence",
+        "title": constellation["name"],
+        "created_at": constellation.get("created_at") or _now(),
+        "logical_ids": [f"urn:sfl:akousmata:constellation:{constellation['id']}"],
+        "members": members,
+    }
+    if constellation.get("note"):
+        doc["description"] = str(constellation["note"])[:4096]
+    return auditum.validate_collection(doc)
