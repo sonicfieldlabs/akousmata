@@ -302,6 +302,35 @@ def test_legacy_review_respects_outer_transaction(tmp_path):
         assert store.conn.execute("SELECT state FROM akousmata_derivative_grants").fetchone()[0] == "granted"
 
 
+def test_matching_legacy_read_binds_before_first_watcher(tmp_path):
+    with SpectralStore(tmp_path) as store:
+        record, wav, npy = _retained_pair(store, with_covenant=False)
+        rid = record["akousma_id"]
+        assert derivatives.read_derivative(store, rid, "view:1") == npy.read_bytes()
+        assert not store.conn.in_transaction
+
+    # Reopen before changing the policy, without ever running recovery.
+    with SpectralStore(tmp_path) as store:
+        record["covenant"] = {"id": "new/1"}
+        store.put(record)
+        assert derivatives.reconcile_derivatives(store)["reauthorization_required"] == 0
+        assert not wav.exists() and not npy.exists()
+
+
+def test_matching_legacy_read_respects_outer_transaction(tmp_path):
+    with AkousmataStore(tmp_path) as store:
+        record, wav, _ = _retained_pair(store, with_covenant=False)
+        derivatives._tables(store)
+        store.conn.execute("BEGIN")
+        assert resolve_audio_path(store, record) == wav
+        assert store.conn.in_transaction
+        query = "SELECT grant_digest, policy_digest FROM akousmata_derivative_bindings"
+        grant_digest, policy_digest = store.conn.execute(query).fetchone()
+        assert grant_digest == policy_digest
+        store.conn.rollback()
+        assert store.conn.execute(query).fetchone() is None
+
+
 @pytest.mark.parametrize("change", ["revoked", "expired", "forgotten", "consent", "covenant", "removed"])
 def test_legacy_retention_ends_on_actual_policy_change(tmp_path, change):
     with SpectralStore(tmp_path) as store:

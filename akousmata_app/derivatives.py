@@ -138,15 +138,18 @@ def _bind_policy(store, record_id, grant_digest, policy_digest):
         (record_id, grant_digest, policy_digest))
 
 
-def _mark_legacy_grant(store, record_id, issued, digest):
-    # A first denied read can precede the watcher. Remember that decision even
-    # if the covenant is later removed, without committing a caller's transaction.
+def _capture_legacy_grant(store, record_id, issued, digest, *, pending):
+    # A read can precede the watcher. Bind even a matching policy (including
+    # absence of a covenant), without committing a caller's transaction.
     db = store.conn
     db.execute('SAVEPOINT legacy_derivative_grant')
     try:
         updated = db.execute("""UPDATE akousmata_derivative_grants
-            SET state='reauthorization_required'
-            WHERE record_id=? AND bundle_digest=? AND state='granted'""", (record_id, issued))
+            SET state=?
+            WHERE record_id=? AND bundle_digest=? AND state='granted'
+            AND NOT EXISTS (SELECT 1 FROM akousmata_derivative_bindings
+                            WHERE record_id=? AND grant_digest=?)""",
+            ('reauthorization_required' if pending else 'granted', record_id, issued, record_id, issued))
         if updated.rowcount:
             _bind_policy(store, record_id, issued, digest)
     except BaseException:
@@ -207,7 +210,7 @@ def grant_derivatives(store, record_id, *, memory, derivatives_permitted, expire
         store.conn.commit()
 
 
-def _retained_bundle(store, record_id, *, reconcile=False):
+def _retained_bundle(store, record_id):
     """Retention can outlast access while the owner reviews a legacy grant."""
     grant = store.conn.execute('''SELECT g.*, b.policy_digest FROM akousmata_derivative_grants g
         LEFT JOIN akousmata_derivative_bindings b
@@ -236,10 +239,7 @@ def _retained_bundle(store, record_id, *, reconcile=False):
     if grant['policy_digest'] is None:
         # Capture once. A later covenant edit, including adding or removing it,
         # must invalidate retention even if the legacy digest would still match.
-        if pending:
-            _mark_legacy_grant(store, record_id, issued, digest)
-        elif reconcile:
-            _bind_policy(store, record_id, issued, digest)
+        _capture_legacy_grant(store, record_id, issued, digest, pending=pending)
     return record, bundle, pending
 
 
@@ -292,7 +292,7 @@ def reconcile_derivatives(store):
     pending = 0
     for record_id, refs in indexed.items():
         try:
-            record, bundle, needs_review = _retained_bundle(store, record_id, reconcile=True)
+            record, bundle, needs_review = _retained_bundle(store, record_id)
         except ValueError:
             obsolete.update(refs)
             continue
