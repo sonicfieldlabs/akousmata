@@ -145,57 +145,182 @@ def resolve(store, constellation: dict[str, Any]) -> dict[str, Any]:
     return {**constellation, "members": members, "playable_count": playable}
 
 
+def _is_private_scope(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for key in ("privacy", "visibility", "disclosure", "audience"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip().lower() in {"private", "owner_local", "restricted"}:
+            return True
+    return obj.get("private") is True or obj.get("restricted") is True
+
+
+def _has_restricted_privacy_policy(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "privacy_mode" and item == "incognito":
+                return True
+            if key == "raw_audio_policy" and item in {"withheld", "deleted"}:
+                return True
+            if (
+                key in {"consent", "consent_status", "permission"}
+                and isinstance(item, str)
+                and item in {"denied", "revoked", "withheld", "restricted"}
+            ):
+                return True
+            if _has_restricted_privacy_policy(item):
+                return True
+    elif isinstance(value, list):
+        return any(_has_restricted_privacy_policy(v) for v in value)
+    return False
+
+
+def _collection_record_snapshot_eligible(record: dict[str, Any]) -> bool:
+    from akousma.retained_policy import blocks_untyped_prose, retained_covenant
+    from akousmata_app.exports import exportable
+
+    if not exportable(record)[0]:
+        return False
+    app_ext = (record.get("extensions") or {}).get("akousmata.app")
+    human = (app_ext.get("human_record") if isinstance(app_ext, dict) else None)
+    if any(_is_private_scope(obj) for obj in (record, app_ext, human)):
+        return False
+    if _has_restricted_privacy_policy(record):
+        return False
+    raw_cov = record.get("covenant")
+    if isinstance(raw_cov, dict) and (set(raw_cov) & {"prose", "body", "full_text", "rules_text", "raw_text"}):
+        return False
+    if blocks_untyped_prose(retained_covenant(record)):
+        return False
+    return True
+
+
+def _collection_member_eligible(store, record: dict[str, Any]) -> bool:
+    from akousmata_app.records import effective_record
+
+    if not _collection_record_snapshot_eligible(record):
+        return False
+    eff = effective_record(store, record["akousma_id"], base=record) or record
+    if eff is not record and not _collection_record_snapshot_eligible(eff):
+        return False
+    return True
+
+
+def _sanitize_collection_text(
+    text: Any,
+    *,
+    max_len: int,
+    fallback: str | None = None,
+) -> str | None:
+    from auditum.manifest import unsafe_text
+    from akousma.auditum_bridge import has_inline_audio_payload
+    from akousmata_app.exports import _LOCAL_PATH_RE, _WINDOWS_PATH_RE
+
+    if not isinstance(text, str):
+        return fallback
+    cleaned = " ".join(text.split())
+    if not cleaned or has_inline_audio_payload(cleaned):
+        return fallback
+    if not unsafe_text(cleaned):
+        return cleaned[:max_len]
+
+    scrubbed = _LOCAL_PATH_RE.sub("[redacted]", cleaned)
+    scrubbed = _WINDOWS_PATH_RE.sub("[redacted]", scrubbed)
+    safe_tokens = [
+        "[redacted]" if unsafe_text(tok) else tok
+        for tok in scrubbed.split()
+    ]
+    candidate = " ".join(safe_tokens).strip()
+    if (
+        not candidate
+        or all(tok == "[redacted]" for tok in candidate.split())
+        or unsafe_text(candidate)
+        or has_inline_audio_payload(candidate)
+    ):
+        return fallback
+    return candidate[:max_len]
+
+
 def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str, Any]:
     """Export a constellation as a validated Tier 2 ``auditum.collection/1`` document.
 
-    Preserves walk order and surfaces forgotten/removed members honestly via
-    ``status: "forgotten"`` + ``absence_reason`` under ``missing_member_policy: "surface_absence"``.
+    Preserves walk order and surfaces forgotten, withheld, and unavailable members
+    honestly under ``missing_member_policy: "surface_absence"``.
     """
     import hashlib
+    import math
     import tempfile
     from pathlib import Path
     import auditum
-    from akousma.auditum_bridge import akousma_to_auditum
+    from akousma.auditum_bridge import _normalize_rfc3339, akousma_to_auditum
 
     members: list[dict[str, Any]] = []
-    indexed_by_akm: dict[str, dict[str, Any]] = {}
-    for entry in store.list_auditums(limit=1000):
-        aid = entry.get("akousma_id")
-        if isinstance(aid, str) and aid:
-            indexed_by_akm[aid] = entry
 
     for akousma_id in constellation.get("akousma_ids") or []:
         logical_urn = f"urn:sfl:akousma:{akousma_id}"
-        record = store.get(akousma_id)
-        if record is None:
+        if store.forgotten(akousma_id) is not None:
             placeholder_hex = hashlib.sha256(f"forgotten:{akousma_id}".encode("utf-8")).hexdigest()
             members.append({
                 "genesis_id": f"sha256:{placeholder_hex}",
                 "status": "forgotten",
-                "absence_reason": "Memory forgotten or no longer present in the local store.",
+                "absence_reason": "Memory has a forgetting receipt in the local store.",
                 "logical_ids": [logical_urn],
                 "role": "constellation_member",
             })
             continue
 
-        indexed = indexed_by_akm.get(akousma_id)
+        record = store.get(akousma_id)
+        if record is None:
+            placeholder_hex = hashlib.sha256(f"unavailable:{akousma_id}".encode("utf-8")).hexdigest()
+            members.append({
+                "genesis_id": f"sha256:{placeholder_hex}",
+                "status": "unavailable",
+                "absence_reason": "Memory is not present in the local store.",
+                "logical_ids": [logical_urn],
+                "role": "constellation_member",
+            })
+            continue
+
+        if not _collection_member_eligible(store, record):
+            placeholder_hex = hashlib.sha256(f"withheld:{akousma_id}".encode("utf-8")).hexdigest()
+            members.append({
+                "genesis_id": f"sha256:{placeholder_hex}",
+                "status": "withheld",
+                "absence_reason": "Memory is withheld under current disclosure or covenant policy.",
+                "logical_ids": [logical_urn],
+                "role": "constellation_member",
+            })
+            continue
+
+        indexed = store.canonical_auditum_for(akousma_id)
         if indexed and indexed.get("genesis_id") and indexed.get("head_ids"):
             gid = indexed["genesis_id"]
             heads = list(indexed["head_ids"])
         else:
             # Derive deterministic genesis_id & head_ids via a lightweight metadata-only snapshot
-            with tempfile.TemporaryDirectory(prefix="akousmata-con-") as td:
-                snap = Path(td) / "member.auditum"
-                akousma_to_auditum(
-                    record,
-                    store=store,
-                    output_path=snap,
-                    target_projection="absent",
-                    include_audio=False,
-                    include_markdown=False,
-                )
-                rep = auditum.verify(snap)
-            rep.raise_if_invalid()
+            try:
+                with tempfile.TemporaryDirectory(prefix="akousmata-con-") as td:
+                    snap = Path(td) / "member.auditum"
+                    akousma_to_auditum(
+                        record,
+                        store=store,
+                        output_path=snap,
+                        target_projection="absent",
+                        include_audio=False,
+                        include_markdown=False,
+                    )
+                    rep = auditum.verify(snap)
+                rep.raise_if_invalid()
+            except (ValueError, auditum.AuditumError):
+                placeholder_hex = hashlib.sha256(f"withheld:{akousma_id}".encode("utf-8")).hexdigest()
+                members.append({
+                    "genesis_id": f"sha256:{placeholder_hex}",
+                    "status": "withheld",
+                    "absence_reason": "Memory is withheld under current export policy.",
+                    "logical_ids": [logical_urn],
+                    "role": "constellation_member",
+                })
+                continue
             gid = rep.manifest["genesis_id"]
             heads = list(rep.manifest["head_ids"])
 
@@ -207,23 +332,29 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
             "role": "constellation_member",
         }
         dur = (record.get("audio") or {}).get("duration_seconds")
-        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(float(dur)) and dur >= 0:
             m_entry["duration_ms"] = round(float(dur) * 1000.0, 3)
         members.append(m_entry)
 
     if not members:
         raise ValueError("Cannot export an empty constellation as auditum.collection/1")
 
+    safe_title = _sanitize_collection_text(
+        constellation.get("name"),
+        max_len=512,
+        fallback=f"Constellation {constellation['id']}"[:512],
+    )
     doc: dict[str, Any] = {
         "schema": "auditum.collection/1",
         "collection_id": constellation["id"],
         "collection_kind": "constellation",
         "missing_member_policy": "surface_absence",
-        "title": constellation["name"],
-        "created_at": constellation.get("created_at") or _now(),
+        "title": safe_title,
+        "created_at": _normalize_rfc3339(constellation.get("created_at") or _now()),
         "logical_ids": [f"urn:sfl:akousmata:constellation:{constellation['id']}"],
         "members": members,
     }
-    if constellation.get("note"):
-        doc["description"] = str(constellation["note"])[:4096]
+    safe_desc = _sanitize_collection_text(constellation.get("note"), max_len=4096, fallback=None)
+    if safe_desc:
+        doc["description"] = safe_desc
     return auditum.validate_collection(doc)

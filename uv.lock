@@ -34,7 +34,7 @@ dependencies = [
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:36a6840ea18dc2a6edc17f2f4b9609d94e83712e34f079c094cb9b7144f19391" },
+    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:6bf913606137c75d0bf0dccd5b9cc726e7ccfdc6f33c8ce55b4bbb1f7ccfc417" },
 ]
 
 [package.metadata]

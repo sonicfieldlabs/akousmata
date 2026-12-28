@@ -15,9 +15,16 @@ import re
 import threading
 from typing import Any
 
+from akousma.auditum_bridge import _PRIVATE_FIELD_NAMES, has_inline_audio_payload
 from akousma.model_ecology import embedding as validated_embedding
+from akousma.retained_policy import blocks_untyped_prose, retained_covenant
 
-from akousmata_app.records import card, summary_line
+from akousmata_app.acoustic.catalog import allowed as acoustic_allowed
+from akousmata_app.exports import exportable
+from akousmata_app.records import card, effective_record, summary_line
+
+_PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted"})
+_RAW_COVENANT_PROSE_KEYS = frozenset({"prose", "body", "full_text", "rules_text", "raw_text"})
 
 _TOKEN_RE = re.compile(r"[a-zà-öø-ÿ]{3,}")
 _STOP = {
@@ -187,23 +194,189 @@ def similar(store, akousma_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
     return scored[: max(1, min(limit, 50))]
 
 
+def _is_private_scope(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for key in ("privacy", "visibility", "disclosure", "audience"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip().lower() in _PRIVATE_SCOPE_VALUES:
+            return True
+    return obj.get("private") is True or obj.get("restricted") is True
+
+
+def _is_private_namespace(ns: str, entry: Any) -> bool:
+    if not isinstance(ns, str):
+        return False
+    if ns in _PRIVATE_FIELD_NAMES or ns.startswith(("_private", "private.")):
+        return True
+    if not isinstance(entry, dict):
+        return False
+    if _is_private_scope(entry):
+        return True
+    payload = entry.get("payload")
+    return isinstance(payload, dict) and _is_private_scope(payload)
+
+
+def _record_snapshot_eligible(record: dict[str, Any]) -> bool:
+    if not exportable(record)[0]:
+        return False
+    if not acoustic_allowed(record):
+        return False
+    app_ext = (record.get("extensions") or {}).get("akousmata.app")
+    human = app_ext.get("human_record") if isinstance(app_ext, dict) else None
+    if any(_is_private_scope(obj) for obj in (record, app_ext, human)):
+        return False
+    raw_cov = record.get("covenant")
+    if isinstance(raw_cov, dict) and (set(raw_cov) & _RAW_COVENANT_PROSE_KEYS):
+        return False
+    if blocks_untyped_prose(retained_covenant(record)):
+        return False
+    return True
+
+
+def _canonical_record_eligible(store, record: dict[str, Any]) -> bool:
+    rid = record.get("akousma_id")
+    if not isinstance(rid, str) or not rid or store.forgotten(rid) is not None:
+        return False
+    if not _record_snapshot_eligible(record):
+        return False
+    eff = effective_record(store, rid, base=record) or record
+    if eff is not record and not _record_snapshot_eligible(eff):
+        return False
+    return True
+
+
+def _archive_entry_eligible(store, entry: dict[str, Any], raw_bytes: bytes | None = None) -> bool:
+    import auditum
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID, _extract_layers_and_disclosures
+
+    gid = entry.get("genesis_id")
+    if not isinstance(gid, str) or not gid or store.forgotten(gid) is not None:
+        return False
+    logical_urn_ids = [
+        lid.removeprefix("urn:sfl:akousma:")
+        for lid in (entry.get("logical_ids") or [])
+        if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:")
+    ]
+    if any(store.forgotten(uid) is not None for uid in logical_urn_ids if uid):
+        return False
+
+    if entry.get("is_sfl_akousma") and isinstance(entry.get("akousma_id"), str) and entry["akousma_id"]:
+        aid = entry["akousma_id"]
+        if store.forgotten(aid) is not None:
+            return False
+        linked = store.get(aid)
+        if linked is not None:
+            return _canonical_record_eligible(store, linked)
+        # Archive-only SFL snapshot: check the verified genesis profile directly.
+        try:
+            container = auditum.load_container(raw_bytes) if raw_bytes is not None else store.verified_auditum(gid)[2]
+            layers, _ = _extract_layers_and_disclosures(container)
+            genesis = layers.get(gid)
+            profile = (genesis.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID) if isinstance(genesis, dict) else None
+            if not isinstance(profile, dict) or not _record_snapshot_eligible(profile):
+                return False
+        except Exception:
+            return False
+    else:
+        for uid in logical_urn_ids:
+            if not uid:
+                continue
+            linked = store.get(uid)
+            if linked is not None and not _canonical_record_eligible(store, linked):
+                return False
+    return True
+
+
+def _safe_public_label(value: Any, *, fallback: str, max_len: int = 256) -> str:
+    from auditum.manifest import unsafe_text
+
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        if text and not unsafe_text(text) and not has_inline_audio_payload(text):
+            return text[:max_len]
+    return fallback
+
+
+def _safe_canonical_label(store, record: dict[str, Any]) -> str:
+    aid = str(record.get("akousma_id") or "")
+    eff = effective_record(store, aid, base=record) or record
+    fallback = f"Akousma {aid}" if aid else "Akousma record"
+    for candidate in (eff.get("summary"), eff.get("subject")):
+        if isinstance(candidate, str) and candidate.strip():
+            safe = _safe_public_label(candidate, fallback="")
+            if safe:
+                return safe
+    return fallback
+
+
+def _canonical_auditum_embeddings(record: dict[str, Any]) -> list[Any]:
+    """Normalize EVERY eligible canonical embedding via Auditum RFC 8785 JCS and float32 decoding."""
+    import auditum
+    from auditum.embeddings import ExtractedEmbedding
+
+    candidates: list[Any] = []
+    app_ext = (record.get("extensions") or {}).get("akousmata.app")
+    if isinstance(app_ext, dict) and not _is_private_scope(app_ext):
+        candidates.extend([app_ext.get("embedding"), app_ext.get("embedding_vector")])
+        if isinstance(app_ext.get("embeddings"), list):
+            candidates.extend(app_ext["embeddings"])
+
+    listening = record.get("listening")
+    if isinstance(listening, dict):
+        for ns in sorted(listening.keys()):
+            entry = listening.get(ns)
+            if not isinstance(entry, dict) or _is_private_namespace(ns, entry):
+                continue
+            payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+            if not isinstance(payload, dict) or _is_private_scope(payload):
+                continue
+            candidates.extend([payload.get("embedding"), payload.get("embedding_vector")])
+            if isinstance(payload.get("embeddings"), list):
+                candidates.extend(payload["embeddings"])
+
+    extracted: list[ExtractedEmbedding] = []
+    seen: set[tuple[str, tuple[float, ...]]] = set()
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        space = cand.get("space")
+        vec = cand.get("vector")
+        if not isinstance(space, dict) or not isinstance(vec, list):
+            continue
+        try:
+            ref, rel_path, raw = auditum.build_embedding_feature(vec, space)
+            clean_space = ref["embedding_space"]
+            space_id = auditum.embedding_space_id(clean_space)
+            decoded = tuple(auditum.decode_embedding_f32(raw, clean_space["dimensions"]))
+        except Exception:
+            continue
+        dedupe_key = (space_id, decoded)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        extracted.append(
+            ExtractedEmbedding(
+                layer_id="",
+                feature_ref=ref,
+                space=clean_space,
+                space_id=space_id,
+                vector=decoded,
+                path=rel_path,
+            )
+        )
+    return extracted
+
+
 def similar_auditum(store, genesis_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
     """Model-free acoustic kinship for an indexed .auditum archive over standardized float32 embeddings.
 
     Compares same-space `features/sha256/*.f32` embeddings across all indexed
-    `.auditum` archives (including third-party Core archives) and any canonical
-    akousma records sharing the exact same canonical embedding space digest.
-    Never calls a model or compares across mismatched embedding spaces.
+    `.auditum` archives (including third-party Core archives) and any eligible
+    canonical akousma records sharing the exact same JCS embedding space digest.
+    Enforces current export/acoustic eligibility and emits only disclosure-safe labels.
     """
-    import tempfile
-    from pathlib import Path
     import auditum
-
-    def _extract_from_bytes(raw: bytes):
-        with tempfile.TemporaryDirectory(prefix="akousmata-emb-") as td:
-            p = Path(td) / "a.auditum"
-            p.write_bytes(raw)
-            return auditum.extract_embeddings(p)
 
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", genesis_id):
         raise ValueError(f"Invalid genesis_id: {genesis_id}")
@@ -213,74 +386,109 @@ def similar_auditum(store, genesis_id: str, *, limit: int = 10) -> list[dict[str
     origin_bytes = store.read_auditum_bytes(genesis_id)
     if not origin_bytes:
         raise KeyError(f"auditum archive bytes unavailable: {genesis_id}")
+    if not _archive_entry_eligible(store, origin_summary, raw_bytes=origin_bytes):
+        raise ValueError(f"Origin archive is not eligible for acoustic similarity: {genesis_id}")
 
-    origin_embs = _extract_from_bytes(origin_bytes)
+    origin_embs = auditum.extract_embeddings(origin_bytes)
     if not origin_embs:
         return []
 
     scored: list[dict[str, Any]] = []
     seen_ids: set[str] = {genesis_id}
 
-    # 1. Compare against all other indexed .auditum archives
-    for entry in store.list_auditums(limit=500):
-        cand_gid = entry.get("genesis_id")
-        if not cand_gid or cand_gid in seen_ids:
-            continue
-        try:
-            cand_bytes = store.read_auditum_bytes(cand_gid)
-            cand_embs = _extract_from_bytes(cand_bytes) if cand_bytes else []
-        except Exception:
-            continue
-        best: tuple[float, Any] | None = None
-        for oe in origin_embs:
-            for ce in cand_embs:
-                cos = auditum.compare_embeddings(oe, ce)
-                if cos is not None and (best is None or cos > best[0]):
-                    best = (cos, ce)
-        if best is not None and best[0] > 0.2:
-            cos, matched = best
-            seen_ids.add(cand_gid)
-            scored.append({
-                "kind": "auditum",
-                "genesis_id": cand_gid,
-                "akousma_id": entry.get("akousma_id"),
-                "subject": entry.get("subject"),
-                "score": round(max(0.0, min(1.0, cos)), 4),
-                "basis": [
-                    f"auditum float32 embedding cosine {cos:.3f} ({matched.space['model']}, {matched.space['dimensions']}d)"
-                ],
-            })
+    # 1. Paginate through ALL indexed .auditum archives (no hardcoded cap)
+    offset = 0
+    batch_size = 200
+    while True:
+        batch = store.list_auditums(limit=batch_size, offset=offset)
+        if not batch:
+            break
+        for entry in batch:
+            cand_gid = entry.get("genesis_id")
+            if not cand_gid or cand_gid in seen_ids:
+                continue
+            try:
+                cand_bytes = store.read_auditum_bytes(cand_gid)
+                if not cand_bytes or not _archive_entry_eligible(store, entry, raw_bytes=cand_bytes):
+                    continue
+                cand_embs = auditum.extract_embeddings(cand_bytes)
+            except Exception:
+                continue
+            best: tuple[float, Any] | None = None
+            for oe in origin_embs:
+                for ce in cand_embs:
+                    cos = auditum.compare_embeddings(oe, ce)
+                    if cos is not None and (best is None or cos > best[0]):
+                        best = (cos, ce)
+            if best is not None and best[0] > 0.2:
+                cos, matched = best
+                seen_ids.add(cand_gid)
+                model_label = _safe_public_label(
+                    matched.space.get("model"),
+                    fallback="embedding-space",
+                    max_len=128,
+                )
+                scored.append({
+                    "kind": "auditum",
+                    "genesis_id": cand_gid,
+                    "akousma_id": entry.get("akousma_id") if entry.get("is_sfl_akousma") else None,
+                    "subject": _safe_public_label(
+                        entry.get("subject"),
+                        fallback=f"Auditum {cand_gid[:19]}",
+                    ),
+                    "score": round(max(0.0, min(1.0, cos)), 4),
+                    "basis": [
+                        f"auditum float32 embedding cosine {cos:.3f} ({model_label}, {matched.space['dimensions']}d)"
+                    ],
+                })
+        if len(batch) < batch_size:
+            break
+        offset += len(batch)
 
-    # 2. Also compare against canonical akousma records carrying matching space embeddings
-    origin_akousma_id = origin_summary.get("akousma_id")
+    # 2. Compare against ALL eligible canonical akousma records (all embeddings, JCS space IDs)
+    origin_akousma_id = (
+        origin_summary.get("akousma_id") if origin_summary.get("is_sfl_akousma") else None
+    )
     for item in _corpus(store):
         rec = item["record"]
         aid = rec["akousma_id"]
-        if aid == origin_akousma_id:
+        if origin_akousma_id and aid == origin_akousma_id:
             continue
-        emb = item["embedding"]
-        if emb is None:
+        if not _canonical_record_eligible(store, rec):
             continue
-        rec_space_id, rec_vec = emb
-        best_cos: float | None = None
-        matched_model: str | None = None
+        cand_embs = _canonical_auditum_embeddings(rec)
+        if not cand_embs:
+            continue
+        best_canon: tuple[float, Any] | None = None
         for oe in origin_embs:
-            if oe.space_id == rec_space_id and oe.space.get("metric") == "cosine":
-                cos = auditum.cosine_similarity(oe.vector, rec_vec)
-                if cos is not None and (best_cos is None or cos > best_cos):
-                    best_cos = cos
-                    matched_model = oe.space["model"]
-        if best_cos is not None and best_cos > 0.2:
+            for ce in cand_embs:
+                cos = auditum.compare_embeddings(oe, ce)
+                if cos is not None and (best_canon is None or cos > best_canon[0]):
+                    best_canon = (cos, ce)
+        if best_canon is not None and best_canon[0] > 0.2:
+            cos, matched = best_canon
+            model_label = _safe_public_label(
+                matched.space.get("model"),
+                fallback="embedding-space",
+                max_len=128,
+            )
             scored.append({
                 "kind": "akousma",
                 "genesis_id": None,
                 "akousma_id": aid,
-                "subject": summary_line(rec),
-                "score": round(max(0.0, min(1.0, best_cos)), 4),
+                "subject": _safe_canonical_label(store, rec),
+                "score": round(max(0.0, min(1.0, cos)), 4),
                 "basis": [
-                    f"canonical embedding cosine {best_cos:.3f} ({matched_model}, {len(rec_vec)}d)"
+                    f"canonical embedding cosine {cos:.3f} ({model_label}, {matched.space['dimensions']}d)"
                 ],
             })
 
-    scored.sort(key=lambda item: -item["score"])
+    scored.sort(
+        key=lambda item: (
+            -item["score"],
+            item["kind"],
+            item["genesis_id"] or "",
+            item["akousma_id"] or "",
+        )
+    )
     return scored[: max(1, min(limit, 50))]

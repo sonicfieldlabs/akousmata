@@ -17,9 +17,9 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 
-from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -148,22 +148,57 @@ def _bound_owner_headers(base_url: str, owner: str) -> dict[str, str]:
     }
 
 
+def _local_route_path(request: Request) -> str:
+    path = request.url.path
+    root_path = request.scope.get("root_path") or ""
+    if root_path and path.startswith(root_path):
+        rest = path[len(root_path):]
+        if not rest or rest.startswith("/"):
+            return rest or "/"
+    return path
+
+
+def _workspace_bound_read(request: Request) -> bool:
+    if request.method.upper() not in {"GET", "HEAD"}:
+        return False
+    local_path = unquote(_local_route_path(request)).rstrip("/")
+    if local_path == "/api/auditum" or local_path.startswith("/api/auditum/"):
+        return True
+    if local_path.startswith("/api/constellations/") and local_path.endswith("/auditum-collection"):
+        return True
+    return False
+
+
+def _workspace_binding_rejection(request: Request) -> JSONResponse | None:
+    if not (_WORKSPACE_ID and _WORKSPACE_GENERATION):
+        return None
+    try:
+        supplied = (
+            _compat_header(request.headers, "x-khipu-workspace", "x-telar-workspace", "x-centaur-workspace"),
+            _compat_header(request.headers, "x-khipu-generation", "x-telar-generation", "x-centaur-generation"),
+            _compat_header(request.headers, "x-khipu-binding", "x-telar-binding", "x-centaur-binding"),
+        )
+    except ValueError:
+        supplied = None
+    if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
+        return JSONResponse(status_code=409, content={"detail": "akousmata refused a stale or mismatched workspace binding"})
+    return None
+
+
+def _require_workspace_binding(request: Request) -> None:
+    if _workspace_binding_rejection(request) is not None:
+        raise HTTPException(status_code=409, detail="akousmata refused a stale or mismatched workspace binding")
+
+
 @app.middleware("http")
 async def workspace_admission(request: Request, call_next):
     rejection = _REQUEST_BOUNDARY.reject(request)
     if rejection is not None:
         return rejection
-    if _WORKSPACE_ID and _WORKSPACE_GENERATION and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
-        try:
-            supplied = (
-                _compat_header(request.headers, "x-khipu-workspace", "x-telar-workspace", "x-centaur-workspace"),
-                _compat_header(request.headers, "x-khipu-generation", "x-telar-generation", "x-centaur-generation"),
-                _compat_header(request.headers, "x-khipu-binding", "x-telar-binding", "x-centaur-binding"),
-            )
-        except ValueError:
-            supplied = None
-        if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
-            return JSONResponse(status_code=409, content={"detail": "akousmata refused a stale or mismatched workspace binding"})
+    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"} or _workspace_bound_read(request):
+        ws_rejection = _workspace_binding_rejection(request)
+        if ws_rejection is not None:
+            return ws_rejection
     return await call_next(request)
 
 
@@ -1065,7 +1100,10 @@ def get_constellation(constellation_id: str) -> dict[str, Any]:
         store.close()
 
 
-@app.get("/api/constellations/{constellation_id}/auditum-collection")
+@app.get(
+    "/api/constellations/{constellation_id}/auditum-collection",
+    dependencies=[Depends(_require_workspace_binding)],
+)
 def get_constellation_auditum_collection(constellation_id: str) -> dict[str, Any]:
     item = constellations.get(constellation_id)
     if item is None:
@@ -1136,12 +1174,17 @@ def get_similar(akousma_id: str, limit: int = 10) -> dict[str, Any]:
         store.close()
 
 
-@app.get("/api/auditum/{genesis_id}/similar")
+@app.get(
+    "/api/auditum/{genesis_id}/similar",
+    dependencies=[Depends(_require_workspace_binding)],
+)
 def get_similar_auditum(genesis_id: str, limit: int = 10) -> dict[str, Any]:
     store = _store()
     try:
         try:
             return {"similar": similar.similar_auditum(store, genesis_id, limit=limit)}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
