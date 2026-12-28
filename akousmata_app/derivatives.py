@@ -126,6 +126,37 @@ def _tables(store):
     store.conn.execute('''CREATE TABLE IF NOT EXISTS akousmata_derivative_grants (
         record_id TEXT PRIMARY KEY, bundle_digest TEXT NOT NULL,
         expires_at REAL NOT NULL, state TEXT NOT NULL)''')
+    # Older producers insert four positional values into the shared grants table.
+    # Keep their original digest intact and bind the observed top-level policy separately.
+    store.conn.execute('''CREATE TABLE IF NOT EXISTS akousmata_derivative_bindings (
+        record_id TEXT PRIMARY KEY, grant_digest TEXT NOT NULL, policy_digest TEXT NOT NULL)''')
+
+
+def _bind_policy(store, record_id, grant_digest, policy_digest):
+    store.conn.execute('''INSERT OR REPLACE INTO akousmata_derivative_bindings
+        (record_id, grant_digest, policy_digest) VALUES (?, ?, ?)''',
+        (record_id, grant_digest, policy_digest))
+
+
+def _capture_legacy_grant(store, record_id, issued, digest, *, pending):
+    # A read can precede the watcher. Bind even a matching policy (including
+    # absence of a covenant), without committing a caller's transaction.
+    db = store.conn
+    db.execute('SAVEPOINT legacy_derivative_grant')
+    try:
+        updated = db.execute("""UPDATE akousmata_derivative_grants
+            SET state=?
+            WHERE record_id=? AND bundle_digest=? AND state='granted'
+            AND NOT EXISTS (SELECT 1 FROM akousmata_derivative_bindings
+                            WHERE record_id=? AND grant_digest=?)""",
+            ('reauthorization_required' if pending else 'granted', record_id, issued, record_id, issued))
+        if updated.rowcount:
+            _bind_policy(store, record_id, issued, digest)
+    except BaseException:
+        db.execute('ROLLBACK TO legacy_derivative_grant')
+        raise
+    finally:
+        db.execute('RELEASE legacy_derivative_grant')
 
 
 def _bundle_digest(bundle):
@@ -135,7 +166,7 @@ def _bundle_digest(bundle):
 
 def _policy_digest(record, bundle):
     return _bundle_digest({'bundle': bundle, 'consent': record.get('provenance', {}).get('consent_status'),
-                           'covenant': record.get('auditum', {}).get('covenant'),
+                           'covenant': record.get('covenant'),
                            'native_policy': record.get('extensions', {}).get('oida.native-policy')})
 
 
@@ -169,27 +200,55 @@ def grant_derivatives(store, record_id, *, memory, derivatives_permitted, expire
     source_ref = record.get('audio', {}).get('uri', '')
     if re.fullmatch(r'akousmata://objects/[0-9a-f]{64}\.wav', source_ref):
         store.conn.execute('INSERT OR IGNORE INTO akousmata_derivative_objects VALUES (?, ?)', (record_id, source_ref))
+    digest = _policy_digest(record, bundle)
     store.conn.execute('''INSERT INTO akousmata_derivative_grants VALUES (?, ?, ?, 'granted')
         ON CONFLICT(record_id) DO UPDATE SET bundle_digest=excluded.bundle_digest,
         expires_at=excluded.expires_at, state='granted' ''',
-        (record_id, _policy_digest(record, bundle), expires_at))
+        (record_id, digest, expires_at))
+    _bind_policy(store, record_id, digest, digest)
     if commit:
         store.conn.commit()
 
 
-def authorized_bundle(store, record_id):
-    """Recheck live record, forgetting and host grant on every lookup."""
-    _tables(store)
-    grant = store.conn.execute('SELECT * FROM akousmata_derivative_grants WHERE record_id=?',
-                               (record_id,)).fetchone()
+def _retained_bundle(store, record_id):
+    """Retention can outlast access while the owner reviews a legacy grant."""
+    grant = store.conn.execute('''SELECT g.*, b.policy_digest FROM akousmata_derivative_grants g
+        LEFT JOIN akousmata_derivative_bindings b
+        ON b.record_id=g.record_id AND b.grant_digest=g.bundle_digest
+        WHERE g.record_id=?''', (record_id,)).fetchone()
     record = store.get(record_id)
     if not record or store.forgotten(record_id) or grant is None:
         raise ValueError('Derivative access unavailable')
     if record.get('provenance', {}).get('consent_status') in {'denied', 'revoked', 'restricted'}:
         raise ValueError('Derivative consent revoked')
     bundle = record.get('extensions', {}).get('oida.spectral')
-    if grant['state'] != 'granted' or grant['expires_at'] <= time.time() or _policy_digest(record, bundle) != grant['bundle_digest']:
+    if (grant['state'] not in {'granted', 'reauthorization_required'}
+            or grant['expires_at'] <= time.time() or not bundle):
         raise ValueError('Derivative grant expired, revoked or stale')
+    digest = _policy_digest(record, bundle)
+    issued = grant['bundle_digest']
+    if grant['policy_digest'] is not None:
+        if grant['policy_digest'] != digest:
+            raise ValueError('Derivative grant stale')
+    elif issued != digest:
+        # Only recognize the exact previous algorithm for retention, never for access.
+        legacy = {**record, 'covenant': (record.get('auditum') or {}).get('covenant')}
+        if issued != _policy_digest(legacy, bundle):
+            raise ValueError('Derivative grant stale')
+    pending = issued != digest or grant['state'] == 'reauthorization_required'
+    if grant['policy_digest'] is None:
+        # Capture once. A later covenant edit, including adding or removing it,
+        # must invalidate retention even if the legacy digest would still match.
+        _capture_legacy_grant(store, record_id, issued, digest, pending=pending)
+    return record, bundle, pending
+
+
+def authorized_bundle(store, record_id):
+    """Recheck live record, forgetting and host grant on every lookup."""
+    _tables(store)
+    _, bundle, pending = _retained_bundle(store, record_id)
+    if pending:
+        raise ValueError('Derivative grant needs explicit reauthorization')
     return bundle
 
 
@@ -215,7 +274,35 @@ def read_derivative(store, record_id, view_id):
 
 
 @_locked
+def forget_with_derivatives(store, forget, *args, **kwargs):
+    """Commit the receipt and derivative index changes in the same transaction."""
+    with store.write_transaction():
+        receipt = forget(*args, **kwargs)
+        if receipt is not None:
+            _reconcile_derivatives(store)
+        return receipt
+
+
+@_locked
 def reconcile_derivatives(store):
+    with store.write_transaction():
+        return _reconcile_derivatives(store)
+
+
+def _unlink_obsolete(store, ref, path):
+    # A later operation in the outer transaction may have reclaimed this object.
+    if store.conn.execute('SELECT 1 FROM akousmata_derivative_objects WHERE object_ref=?', (ref,)).fetchone():
+        return
+    if path.suffix == '.wav' and store.conn.execute(
+        """SELECT 1 FROM akousmata WHERE json_extract(record, '$.audio.uri')=?
+           AND json_type(record, '$.extensions."oida.spectral"') IS NULL""", (ref,)
+    ).fetchone():
+        return
+    if path.resolve() == path and not path.is_symlink():
+        path.unlink(missing_ok=True)
+
+
+def _reconcile_derivatives(store):
     """Remove expired/forgotten grant objects unless another live grant uses them.
 
     Unindexed objects are left for publication recovery; this function never
@@ -226,35 +313,42 @@ def reconcile_derivatives(store):
         record_id TEXT NOT NULL, object_ref TEXT NOT NULL,
         PRIMARY KEY(record_id, object_ref))''')
     rows = store.conn.execute('SELECT record_id, object_ref FROM akousmata_derivative_objects').fetchall()
-    live, obsolete = set(), set()
+    indexed = {}
     for row in rows:
+        indexed.setdefault(row['record_id'], set()).add(row['object_ref'])
+    live, obsolete = set(), set()
+    pending = 0
+    for record_id, refs in indexed.items():
         try:
-            bundle = authorized_bundle(store, row['record_id'])
-            current = {v.get('object_ref') for v in bundle['views'] if v['state'] == 'retained'}
-            current.add((store.get(row['record_id']) or {}).get('audio', {}).get('uri'))
-            (live if row['object_ref'] in current else obsolete).add(row['object_ref'])
+            record, bundle, needs_review = _retained_bundle(store, record_id)
         except ValueError:
-            obsolete.add(row['object_ref'])
+            obsolete.update(refs)
+            continue
+        current = {v.get('object_ref') for v in bundle['views'] if v['state'] == 'retained'}
+        current.add((record.get('audio') or {}).get('uri'))
+        live.update(refs & current)
+        obsolete.update(refs - current)
+        if needs_review:
+            pending += 1
     removed = 0
     # Existing non-native audio records retain their independent ownership.
     for row in store.conn.execute('SELECT akousma_id FROM akousmata').fetchall():
         record = store.get(row['akousma_id'])
         if 'oida.spectral' not in record.get('extensions', {}):
-            live.add(record.get('audio', {}).get('uri'))
+            live.add((record.get('audio') or {}).get('uri'))
     for ref in obsolete - live:
         name = ref.removeprefix('akousmata://objects/')
+        path = None
         if OBJECT_NAME.fullmatch(name):
             path = Path(store.root) / 'objects' / name
-            if not path.is_symlink():
-                path.unlink(missing_ok=True)
-                removed += 1
         elif re.fullmatch(r'[0-9a-f]{64}\.wav', name):
             path = Path(store.root) / 'objects' / name[:2] / name
-            if not path.is_symlink():
-                path.unlink(missing_ok=True)
+        if path is not None and not path.is_symlink():
+            store.conn.defer_after_commit(lambda ref=ref, path=path: _unlink_obsolete(store, ref, path))
+            if path.suffix == '.npy':
+                removed += 1
         store.conn.execute('DELETE FROM akousmata_derivative_objects WHERE object_ref=?', (ref,))
-    store.conn.commit()
-    return {'removed_objects': removed}
+    return {'removed_objects': removed, 'reauthorization_required': pending}
 
 
 def _durable_json(path, value):
@@ -308,10 +402,10 @@ def recover_derivatives(store):
 
 @_locked
 def revoke_derivatives(store, record_id):
-    _tables(store)
-    store.conn.execute("UPDATE akousmata_derivative_grants SET state='revoked' WHERE record_id=?", (record_id,))
-    store.conn.commit()
-    return reconcile_derivatives.__wrapped__(store)
+    with store.write_transaction():
+        _tables(store)
+        store.conn.execute("UPDATE akousmata_derivative_grants SET state='revoked' WHERE record_id=?", (record_id,))
+        return _reconcile_derivatives(store)
 
 
 @_locked

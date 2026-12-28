@@ -12,15 +12,24 @@
       "published": false
     },
     {
+      "distribution": "auditum",
+      "version": "0.2.0",
+      "wheel": "vendor/auditum-0.2.0-py3-none-any.whl",
+      "sha256": "92622f94a75f5d8b639e2a7984240ecb7439c1f20af52548dad3e423754714b0",
+      "source_repository": "auditum-record",
+      "base_commit": "14a2c3bd21be834d5c418ef98de3b68d9fc6ec49",
+      "build_state": "Built from committed auditum-record main at base_commit (clean worktree) with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
+      "published": false
+    },
+    {
       "distribution": "akousma",
-      "version": "0.11.4",
-      "wheel": "vendor/akousma-0.11.4-py3-none-any.whl",
-      "sha256": "0075d502a35b164e9b3356888887d588ff72fdc327fc26fa6fefd1d8576f0791",
+      "version": "0.12.0",
+      "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
+      "sha256": "53add4fd0232c6e55b2603f2fda618262ddedc240a2587a23e7e00f61da9fcc3",
       "source_repository": "earworm",
-      "base_commit": "c8a448e33bfa71fb223c6dec54f077e9f868aebd",
-      "build_state": "Local source snapshot over base_commit. Hatchling 1.33.0 with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
-      "published": false,
-      "source_inventory_sha256": "d180658e9afb80e9e7f9b78e8fd72d9eb965652d8d2d2d2fab545abd54ea3ded"
+      "base_commit": "bd8b9d085384427c1bd50edbc045ab121b9cfa56",
+      "build_state": "Built from committed earworm feat/auditum-profile at base_commit (clean worktree) with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
+      "published": false
     }
   ]
 }

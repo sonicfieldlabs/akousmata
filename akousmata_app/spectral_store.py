@@ -1,7 +1,7 @@
 """Allow curation of retained 1.8 accounts without reauthoring their evidence."""
 from akousma import AkousmataStore
 from akousma.record_evolution import _same_json
-from akousmata_app.derivatives import resolve_numeric, reconcile_derivatives
+from akousmata_app.derivatives import forget_with_derivatives, resolve_numeric
 
 
 class SpectralStore(AkousmataStore):
@@ -19,6 +19,4 @@ class SpectralStore(AkousmataStore):
         return super().put(record, **kwargs)
 
     def forget_with_receipt(self, *args, **kwargs):
-        receipt = super().forget_with_receipt(*args, **kwargs)
-        reconcile_derivatives(self)
-        return receipt
+        return forget_with_derivatives(self, super().forget_with_receipt, *args, **kwargs)

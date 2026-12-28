@@ -11,18 +11,19 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 
-from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from akousmata_app import AKOUSMATA_CONTRACT, __version__, circuits, constellations, exports, graph, publication, records, research, similar, watcher, wiki
 from akousmata_app.llm import validate_http_url
@@ -70,17 +71,23 @@ def _compat_env(canonical: str, *legacy: str) -> str | None:
     return current
 
 
+def _header_values(headers: Mapping[str, str], name: str) -> list[str]:
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return list(getlist(name))
+    value = headers.get(name)
+    return [] if value is None else [value]
+
+
 def _compat_header(headers: Mapping[str, str], canonical: str, *legacy: str) -> str | None:
-    current = headers.get(canonical)
-    source = canonical
-    for name in legacy:
-        former = headers.get(name)
-        if former is None:
-            continue
-        if current is None:
-            current, source = former, name
-        elif current != former:
-            raise ValueError(f"{source} conflicts with legacy {name}")
+    current: str | None = None
+    source: str | None = None
+    for name in (canonical, *legacy):
+        for value in _header_values(headers, name):
+            if current is None:
+                current, source = value, name
+            elif value != current:
+                raise ValueError(f"{source} conflicts with {name}")
     return current
 
 
@@ -147,22 +154,78 @@ def _bound_owner_headers(base_url: str, owner: str) -> dict[str, str]:
     }
 
 
+def _local_route_path(request: Request) -> str:
+    path = request.url.path
+    root_path = request.scope.get("root_path") or ""
+    if root_path and path.startswith(root_path):
+        rest = path[len(root_path):]
+        if not rest or rest.startswith("/"):
+            return rest or "/"
+    return path
+
+
+_WORKSPACE_HEADER_NAMES = (
+    "x-khipu-workspace",
+    "x-telar-workspace",
+    "x-centaur-workspace",
+    "x-khipu-generation",
+    "x-telar-generation",
+    "x-centaur-generation",
+    "x-khipu-binding",
+    "x-telar-binding",
+    "x-centaur-binding",
+)
+
+
+def _has_workspace_headers(request: Request) -> bool:
+    return any(_header_values(request.headers, name) for name in _WORKSPACE_HEADER_NAMES)
+
+
+def _workspace_bound_read(request: Request) -> bool:
+    if request.method.upper() not in {"GET", "HEAD"}:
+        return False
+    local_path = unquote(_local_route_path(request)).rstrip("/")
+    if local_path == "/api/auditum" or local_path.startswith("/api/auditum/"):
+        return True
+    if local_path.startswith("/api/constellations/") and local_path.endswith("/auditum-collection"):
+        return True
+    return False
+
+
+def _workspace_binding_rejection(request: Request) -> JSONResponse | None:
+    try:
+        supplied = (
+            _compat_header(request.headers, "x-khipu-workspace", "x-telar-workspace", "x-centaur-workspace"),
+            _compat_header(request.headers, "x-khipu-generation", "x-telar-generation", "x-centaur-generation"),
+            _compat_header(request.headers, "x-khipu-binding", "x-telar-binding", "x-centaur-binding"),
+        )
+    except ValueError:
+        return JSONResponse(status_code=409, content={"detail": "akousmata refused conflicting workspace binding headers"})
+    if not (_WORKSPACE_ID and _WORKSPACE_GENERATION):
+        return None
+    if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
+        return JSONResponse(status_code=409, content={"detail": "akousmata refused a stale or mismatched workspace binding"})
+    return None
+
+
+def _require_workspace_binding(request: Request) -> None:
+    if _workspace_binding_rejection(request) is not None:
+        raise HTTPException(status_code=409, detail="akousmata refused a stale or mismatched workspace binding")
+
+
 @app.middleware("http")
 async def workspace_admission(request: Request, call_next):
     rejection = _REQUEST_BOUNDARY.reject(request)
     if rejection is not None:
         return rejection
-    if _WORKSPACE_ID and _WORKSPACE_GENERATION and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
-        try:
-            supplied = (
-                _compat_header(request.headers, "x-khipu-workspace", "x-telar-workspace", "x-centaur-workspace"),
-                _compat_header(request.headers, "x-khipu-generation", "x-telar-generation", "x-centaur-generation"),
-                _compat_header(request.headers, "x-khipu-binding", "x-telar-binding", "x-centaur-binding"),
-            )
-        except ValueError:
-            supplied = None
-        if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
-            return JSONResponse(status_code=409, content={"detail": "akousmata refused a stale or mismatched workspace binding"})
+    if (
+        request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        or _workspace_bound_read(request)
+        or _has_workspace_headers(request)
+    ):
+        ws_rejection = _workspace_binding_rejection(request)
+        if ws_rejection is not None:
+            return ws_rejection
     return await call_next(request)
 
 
@@ -617,13 +680,16 @@ def patch_record(akousma_id: str, body: RecordPatch) -> dict[str, Any]:
     store = _store()
     try:
         try:
-            record = records.update_record(store, akousma_id, patch)
+            record, overlay = records.update_record_with_overlay(store, akousma_id, patch)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         wiki.ingest(store, akousma_id)
-        return {"record": record, "operation": "library_curation"}
+        out: dict[str, Any] = {"record": record, "operation": "library_curation"}
+        if overlay is not None:
+            out["overlay_id"] = overlay["overlay_id"]
+        return out
     finally:
         store.close()
 
@@ -633,7 +699,7 @@ def add_relation(akousma_id: str, body: RelationBody) -> dict[str, Any]:
     store = _store()
     try:
         try:
-            record = records.add_relation(
+            record, overlay = records.add_relation_with_overlay(
                 store,
                 akousma_id,
                 body.type,
@@ -649,7 +715,10 @@ def add_relation(akousma_id: str, body: RelationBody) -> dict[str, Any]:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         wiki.ingest(store, akousma_id)
-        return {"record": record}
+        out: dict[str, Any] = {"record": record}
+        if overlay is not None:
+            out["overlay_id"] = overlay["overlay_id"]
+        return out
     finally:
         store.close()
 
@@ -659,11 +728,14 @@ def delete_relation(akousma_id: str, type: str, target_akousma_id: str) -> dict[
     store = _store()
     try:
         try:
-            record = records.remove_relation(store, akousma_id, type, target_akousma_id)
+            record, overlay = records.remove_relation_with_overlay(store, akousma_id, type, target_akousma_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         wiki.ingest(store, akousma_id)
-        return {"record": record}
+        out: dict[str, Any] = {"record": record}
+        if overlay is not None:
+            out["overlay_id"] = overlay["overlay_id"]
+        return out
     finally:
         store.close()
 
@@ -758,7 +830,7 @@ def audio(akousma_id: str):
 def tags() -> dict[str, Any]:
     store = _store()
     try:
-        return {"tags": store.tags() if hasattr(store, "tags") else []}
+        return {"tags": records.effective_tags(store)}
     finally:
         store.close()
 
@@ -981,23 +1053,33 @@ def _poll_changed_records(cursor_at: str, cursor_id: str, limit: int = 50) -> li
         store.close()
 
 
+def _poll_change_sequence(sequence):
+    with open_store() as store:
+        if sequence is None:
+            return store.change_sequence(), []
+        changes = store.changes_since(sequence, limit=50)
+        updates = []
+        for change in changes:
+            sequence = change["sequence"]
+            if change["event"] in ("record", "overlay"):
+                record = store.effective_record(change["akousma_id"])
+                if record:
+                    updates.append(records.card(record))
+        return sequence, updates
+
+
 @app.get("/api/events")
 async def change_events() -> StreamingResponse:
     async def stream():
-        cursor_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        cursor_id = ""
+        sequence, _ = await asyncio.to_thread(_poll_change_sequence, None)
         while True:
             await asyncio.sleep(2.0)
             try:
-                fresh = await asyncio.to_thread(_poll_changed_records, cursor_at, cursor_id, 50)
+                sequence, updates = await asyncio.to_thread(_poll_change_sequence, sequence)
             except Exception:
                 continue
-            for record in fresh:
-                rec_at = str(record.get("created_at") or cursor_at)
-                rec_id = str(record.get("akousma_id") or "")
-                if (rec_at, rec_id) > (cursor_at, cursor_id):
-                    cursor_at, cursor_id = rec_at, rec_id
-                yield f"data: {json.dumps(records.card(record), ensure_ascii=False)}\n\n"
+            for card in updates:
+                yield f"data: {json.dumps(card, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -1041,6 +1123,24 @@ def get_constellation(constellation_id: str) -> dict[str, Any]:
     store = _store()
     try:
         return {"constellation": constellations.resolve(store, item)}
+    finally:
+        store.close()
+
+
+@app.get(
+    "/api/constellations/{constellation_id}/auditum-collection",
+    dependencies=[Depends(_require_workspace_binding)],
+)
+def get_constellation_auditum_collection(constellation_id: str) -> dict[str, Any]:
+    item = constellations.get(constellation_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"constellation not found: {constellation_id}")
+    store = _store()
+    try:
+        try:
+            return {"collection": constellations.export_auditum_collection(store, item)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         store.close()
 
@@ -1095,6 +1195,25 @@ def get_similar(akousma_id: str, limit: int = 10) -> dict[str, Any]:
     try:
         try:
             return {"similar": similar.similar(store, akousma_id, limit=limit)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        store.close()
+
+
+@app.get(
+    "/api/auditum/{genesis_id}/similar",
+    dependencies=[Depends(_require_workspace_binding)],
+)
+def get_similar_auditum(genesis_id: str, limit: int = 10) -> dict[str, Any]:
+    store = _store()
+    try:
+        try:
+            return {"similar": similar.similar_auditum(store, genesis_id, limit=limit)}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     finally:
@@ -1747,6 +1866,267 @@ def bundle_import(body: dict[str, Any]):
             return import_bundle(store, data, supported_contracts=body["supported_contracts"])
     except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class AuditumExportBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    akousma_id: str = Field(min_length=1, max_length=256)
+    projection: str = Field(default="full", max_length=32)
+    include_audio: StrictBool = Field(default_factory=lambda data: data["projection"] == "full")
+    local_only: StrictBool = True
+    media_release_audience: str | None = Field(default=None, max_length=256)
+    media_release_authority: str | None = Field(default=None, max_length=512)
+    media_release_basis: str | None = Field(default=None, max_length=512)
+    strip_audiences: list[str] | None = None
+    external_resolvers: list[str] | None = None
+    authority: str | None = Field(default=None, max_length=512)
+
+
+def _parse_byte_range(header_value: str, total_size: int) -> tuple[int, int] | None:
+    """Parse a single RFC 9110 bytes Range header into inclusive (start, end)."""
+    if total_size <= 0:
+        return None
+    raw = header_value.strip()
+    if not raw.lower().startswith("bytes="):
+        return None
+    spec = raw[6:]
+    if not re.fullmatch(r"(?:[0-9]+-[0-9]*|-[0-9]+)", spec):
+        return None
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total_size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total_size or end < start:
+        return None
+    return start, min(end, total_size - 1)
+
+
+def _iter_file_slice(path: Path, offset: int, length: int, chunk_size: int = 65536):
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+@app.post("/api/auditum/export")
+def auditum_export(body: AuditumExportBody) -> dict[str, Any]:
+    import base64
+    from akousmata_app.auditum_io import export_auditum
+
+    try:
+        with open_store() as store:
+            result = export_auditum(
+                store,
+                body.akousma_id,
+                projection=body.projection,
+                include_audio=body.include_audio,
+                local_only=body.local_only,
+                media_release_audience=body.media_release_audience,
+                media_release_authority=body.media_release_authority,
+                media_release_basis=body.media_release_basis,
+                strip_audiences=body.strip_audiences,
+                external_resolvers=body.external_resolvers,
+                authority=body.authority,
+            )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raw_bytes = result.pop("archive_bytes", b"")
+    result["archive_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+    return result
+
+
+@app.post("/api/auditum/import")
+async def auditum_import(
+    request: Request,
+    verify_signatures: bool | None = Query(default=None),
+    import_akousma: bool | None = Query(default=None),
+    audience: str | None = Query(default=None, min_length=1, max_length=256),
+) -> dict[str, Any]:
+    import base64
+    from akousmata_app.auditum_io import MAX_AUDITUM_IMPORT_BYTES, import_auditum
+
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    raw_body = bytearray()
+    max_wire = (
+        MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4096
+        if content_type == "application/json"
+        else MAX_AUDITUM_IMPORT_BYTES
+    )
+    async for chunk in request.stream():
+        raw_body.extend(chunk)
+        if len(raw_body) > max_wire:
+            raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+
+    try:
+        for key in ("verify_signatures", "import_akousma", "audience"):
+            if len(request.query_params.getlist(key)) > 1:
+                raise ValueError(f"Duplicate {key} option")
+        if content_type == "application/json" or not content_type:
+            def unique_fields(pairs):
+                fields = dict(pairs)
+                if len(fields) != len(pairs):
+                    raise ValueError("Duplicate JSON fields")
+                return fields
+
+            parsed = json.loads(raw_body.decode("utf-8"), object_pairs_hook=unique_fields)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("archive_base64"), str):
+                raise ValueError("Expected JSON object carrying archive_base64")
+            unknown_keys = set(parsed) - {"archive_base64", "verify_signatures", "import_akousma"}
+            if unknown_keys:
+                raise ValueError(f"Unsupported fields: {', '.join(sorted(unknown_keys))}")
+            b64 = parsed["archive_base64"]
+            if len(b64) > MAX_AUDITUM_IMPORT_BYTES * 4 // 3 + 4:
+                raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+            payload = base64.b64decode(b64, validate=True)
+            def option(name, query):
+                if name not in parsed:
+                    return query is True
+                if type(parsed[name]) is not bool:
+                    raise ValueError(f"{name} must be a JSON boolean")
+                if query is not None and parsed[name] != query:
+                    raise ValueError(f"Conflicting {name} options")
+                return parsed[name]
+
+            verify_sigs = option("verify_signatures", verify_signatures)
+            do_import_akousma = option("import_akousma", import_akousma)
+        elif content_type in ("application/vnd.auditum+zip", "application/octet-stream"):
+            payload = bytes(raw_body)
+            verify_sigs = verify_signatures is True
+            do_import_akousma = import_akousma is True
+        else:
+            raise ValueError(f"Unsupported Content-Type for Auditum import: {content_type}")
+
+        if len(payload) > MAX_AUDITUM_IMPORT_BYTES:
+            raise HTTPException(status_code=413, detail="Auditum import payload exceeds size limit")
+        with open_store() as store:
+            return import_auditum(
+                store,
+                payload,
+                verify_signatures=verify_sigs,
+                import_akousma=do_import_akousma,
+                audience=audience,
+            )
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/auditum")
+def auditum_list(
+    profile: str | None = None,
+    projection: str | None = None,
+    is_sfl_akousma: bool | None = None,
+    akousma_id: str | None = None,
+    limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    from akousmata_app.auditum_io import list_auditums
+
+    try:
+        with open_store() as store:
+            return list_auditums(
+                store,
+                profile=profile,
+                projection=projection,
+                is_sfl_akousma=is_sfl_akousma,
+                akousma_id=akousma_id,
+                limit=limit,
+                offset=offset,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/auditum/{genesis_id}")
+def auditum_detail(genesis_id: str, audience: str | None = None) -> dict[str, Any]:
+    from akousmata_app.auditum_io import inspect_auditum
+
+    try:
+        with open_store() as store:
+            found = inspect_auditum(store, genesis_id, audience=audience)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"auditum not found: {genesis_id}")
+    return found
+
+
+@app.get("/api/auditum/{genesis_id}/media/{media_id}")
+def auditum_media(
+    genesis_id: str,
+    media_id: str,
+    request: Request,
+    audience: str | None = None,
+):
+    from akousmata_app.auditum_io import resolve_auditum_media
+
+    try:
+        with open_store() as store:
+            resolved = resolve_auditum_media(store, genesis_id, media_id, audience=audience)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    total = resolved["byte_length"]
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "ETag": f'"sha256:{resolved["sha256"]}"',
+        "X-Auditum-Media-Aligned-64": "true" if resolved["aligned_64"] else "false",
+    }
+    range_header = request.headers.get("range")
+    if range_header is not None:
+        parsed_range = _parse_byte_range(range_header, total) if len(request.headers.getlist("range")) == 1 else None
+        if parsed_range is None:
+            return Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": f"bytes */{total}"},
+            )
+        start, end = parsed_range
+        length = end - start + 1
+        return StreamingResponse(
+            _iter_file_slice(resolved["archive_path"], resolved["data_start"] + start, length),
+            status_code=206,
+            media_type=resolved["mime"],
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(length),
+            },
+        )
+
+    return StreamingResponse(
+        _iter_file_slice(resolved["archive_path"], resolved["data_start"], total),
+        status_code=200,
+        media_type=resolved["mime"],
+        headers={
+            **base_headers,
+            "Content-Length": str(total),
+        },
+    )
 
 
 @app.post("/api/score")

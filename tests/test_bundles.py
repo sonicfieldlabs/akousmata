@@ -167,3 +167,115 @@ def test_private_restore_never_transfers_source_publication_grant(case):
     import_bundle(target, pack(source, record), supported_contracts=CONTRACTS)
     assert publication.public_record(target, record["akousma_id"]) is None
     assert publication.grant_status(target, record["akousma_id"])["state"] == "unpublished"
+
+
+def test_private_bundle_exports_top_level_covenant_metadata_without_prose(tmp_path, monkeypatch):
+    from akousma import covenant as build_covenant
+
+    monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path / "source"))
+    cov_sha = "a" * 64
+    with AkousmataStore(tmp_path / "source") as source, AkousmataStore(tmp_path / "target") as target:
+        cov = build_covenant(
+            "river-covenant/2",
+            name="river covenant",
+            version="2",
+            contract="akouo/v0.9",
+            sha256_hex=cov_sha,
+            rules_applied=["do_not_reveal:transcript"],
+            withheld=[{"rule": "do_not_reveal", "subject": "transcript", "count": 1,
+                       "note": "private withholding detail"}],
+            commitments=2,
+            note="private free-form note",
+        )
+        # Ensure unexpected raw prose keys on an open covenant dict never leak into the manifest.
+        cov_with_extra = {**cov, "text": "private covenant body prose", "because": "local rationale"}
+        record = new_akousma(
+            audio={"asset_id": "synthetic-covenant", "uri": "file:///unavailable/covenant.wav"},
+            originating_app="oida",
+            covenant=cov_with_extra,
+        )
+        record["provenance"]["consent_status"] = "owned"
+        source.put(record)
+
+        plain = new_akousma(
+            audio={"asset_id": "synthetic-plain", "uri": "file:///unavailable/plain.wav"},
+            originating_app="oida",
+        )
+        plain["provenance"]["consent_status"] = "owned"
+        source.put(plain)
+
+        result = export_bundle(source, [record["akousma_id"], plain["akousma_id"]], disclosure="private")
+        data = Path(result["archive"]).read_bytes()
+        manifest, _ = inspect_bundle(data)
+
+        by_id = {entry["id"]: entry for entry in manifest["entries"]}
+        exported_cov = by_id[record["akousma_id"]]["covenants"]
+        assert len(exported_cov) == 1
+        assert exported_cov[0] == {
+            "id": "river-covenant/2",
+            "name": "river covenant",
+            "version": "2",
+            "contract": "akouo/v0.9",
+            "sha256": cov_sha,
+            "rules_applied": ["do_not_reveal:transcript"],
+            "withheld": [{"rule": "do_not_reveal", "subject": "transcript", "count": 1}],
+            "commitments": 2,
+        }
+        assert "text" not in exported_cov[0]
+        assert "because" not in exported_cov[0]
+        assert "note" not in exported_cov[0]
+        assert "private free-form note" not in json.dumps(manifest)
+        assert "private withholding detail" not in json.dumps(manifest)
+        assert by_id[plain["akousma_id"]]["covenants"] == []
+
+        receipt = import_bundle(target, data, supported_contracts=CONTRACTS)
+        assert [row["outcome"] for row in receipt["records"]] == ["retained", "retained"]
+        restored = target.get(record["akousma_id"])
+        assert restored == record
+        assert restored["covenant"]["id"] == "river-covenant/2"
+        assert restored["covenant"]["sha256"] == cov_sha
+        assert restored["covenant"]["note"] == "private free-form note"
+
+        # Public projection keeps entry covenants empty.
+        publication.grant(source, record["akousma_id"], ["summary"])
+        pub_result = export_bundle(source, [record["akousma_id"]], disclosure="public-projection")
+        pub_manifest, _ = inspect_bundle(Path(pub_result["archive"]).read_bytes())
+        assert pub_manifest["entries"][0]["covenants"] == []
+
+
+def test_bundle_budgets_include_manifest_and_zip_overhead(tmp_path, monkeypatch):
+    from akousmata_app import bundles
+
+    monkeypatch.setenv("AKOUSMATA_PATH", str(tmp_path))
+    record = new_akousma(
+        audio={"asset_id": "bounded"},
+        originating_app="oida",
+        covenant={"id": "river/2", "rules_applied": ["ignore:speech"] * 128},
+    )
+    with AkousmataStore(tmp_path) as source:
+        source.put(record)
+        # Fixed-width bundle IDs and timestamps keep the expanded member sizes stable.
+        data = pack(source, record)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            expanded = sum(entry.file_size for entry in archive.infolist())
+            assert archive.getinfo("records/0000.json").file_size < expanded - 1
+        assert len(data) < expanded
+        monkeypatch.setattr(bundles, "MAX_BYTES", expanded)
+        inspect_bundle(pack(source, record))
+        before = set((tmp_path / "exports").iterdir())
+
+        monkeypatch.setattr(bundles, "MAX_BYTES", expanded - 1)
+        with pytest.raises(ValueError, match="Bundle exceeds"):
+            pack(source, record)
+
+        # Store members verbatim so ZIP headers alone push the archive over budget.
+        original_zip = zipfile.ZipFile
+
+        def stored_zip(file, mode, **kwargs):
+            return original_zip(file, mode, compression=zipfile.ZIP_STORED)
+
+        monkeypatch.setattr(zipfile, "ZipFile", stored_zip)
+        monkeypatch.setattr(bundles, "MAX_BYTES", expanded)
+        with pytest.raises(ValueError, match="Bundle exceeds"):
+            pack(source, record)
+        assert set((tmp_path / "exports").iterdir()) == before

@@ -102,7 +102,8 @@ def page(store, identifier, *, limit=50, cursor=None, rel_type=None):
     revision = store.conn.execute(
         "SELECT revision FROM relation_index_state WHERE id=1"
     ).fetchone()[0]
-    fingerprint = digest_key = [identifier, rel_type, revision]
+    sequence = store.change_sequence()
+    digest_key = [identifier, rel_type, revision, sequence]
     fingerprint = hashlib.sha256(json.dumps(digest_key).encode()).hexdigest()
     offset = 0
     if cursor:
@@ -117,34 +118,38 @@ def page(store, identifier, *, limit=50, cursor=None, rel_type=None):
                 raise RuntimeError("Relation view changed; restart pagination")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError("Invalid relation cursor") from exc
-    where = "(e.from_id=? OR e.to_id=?) AND (? IS NULL OR e.rel_type=?)"
-    args = (identifier, identifier, rel_type, rel_type)
-    total = store.conn.execute(
-        "SELECT COALESCE(SUM(json_array_length(e.metadata_json)),0) FROM relation_edges e WHERE "
-        + where,
-        args,
-    ).fetchone()[0]
-    rows = store.conn.execute(
-        """SELECT e.from_id,e.to_id,j.key AS ordinal,j.value AS payload,
-        EXISTS(SELECT 1 FROM akousmata WHERE akousma_id=e.to_id) AS present
-        FROM relation_edges e,json_each(e.metadata_json) j WHERE """
-        + where
-        + " ORDER BY e.from_id,e.rel_type,e.to_id,CAST(j.key AS INTEGER) LIMIT ? OFFSET ?",
-        (*args, limit, offset),
-    ).fetchall()
-    edges = [
-        dict(
-            source_ref=r["from_id"],
-            target_ref=r["to_id"],
-            relation=json.loads(r["payload"]),
-            ordinal=r["ordinal"],
-            target_missing=not bool(r["present"]),
-            direction="outgoing" if r["from_id"] == identifier else "incoming",
-        )
-        for r in rows
-    ]
+    # Keep the canonical index for untouched sources. Recompute complete
+    # relation sets for edited sources before direction filtering or paging.
+    edges = []
+    for row in store.conn.execute("""
+        SELECT e.from_id, e.to_id, j.key AS ordinal, j.value AS payload,
+               EXISTS(SELECT 1 FROM akousmata WHERE akousma_id=e.to_id) AS present
+        FROM relation_edges e, json_each(e.metadata_json) j
+        WHERE (e.from_id=? OR e.to_id=?) AND (? IS NULL OR e.rel_type=?)
+        AND NOT EXISTS (SELECT 1 FROM record_overlays o WHERE o.target_akousma_id=e.from_id)
+        """, (identifier, identifier, rel_type, rel_type)):
+        edges.append(dict(source_ref=row["from_id"], target_ref=row["to_id"],
+                          relation=json.loads(row["payload"]), ordinal=row["ordinal"],
+                          target_missing=not bool(row["present"]),
+                          direction="outgoing" if row["from_id"] == identifier else "incoming"))
+    for (source,) in store.conn.execute("SELECT DISTINCT target_akousma_id FROM record_overlays"):
+        record = store.effective_record(source) or {}
+        ordinals = {}
+        for rel in record.get("lineage", {}).get("relations", []):
+            target, kind = rel.get("target_akousma_id"), rel.get("type")
+            if not target or not kind or identifier not in (source, target) or (rel_type and kind != rel_type):
+                continue
+            key = (kind, target)
+            ordinal = ordinals.get(key, 0)
+            ordinals[key] = ordinal + 1
+            edges.append(dict(source_ref=source, target_ref=target, relation=rel, ordinal=ordinal,
+                              target_missing=store.get(target) is None,
+                              direction="outgoing" if source == identifier else "incoming"))
+    edges.sort(key=lambda e: (e["source_ref"], e["relation"]["type"], e["target_ref"], e["ordinal"]))
+    total = len(edges)
+    edges = edges[offset:offset + limit]
     if (
-        revision
+        sequence != store.change_sequence() or revision
         != store.conn.execute(
             "SELECT revision FROM relation_index_state WHERE id=1"
         ).fetchone()[0]

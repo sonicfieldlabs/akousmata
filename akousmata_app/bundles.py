@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import hashlib
+import io
 import json
 from pathlib import Path
 import secrets
@@ -13,6 +14,39 @@ from akousmata_app.exports import exportable, build_pack, claim_clock
 from akousmata_app.paths import store_root
 
 MAX_BYTES = 32 * 1024 * 1024
+_COVENANT_METADATA_KEYS = (
+    "id",
+    "name",
+    "version",
+    "contract",
+    "sha256",
+    "extends",
+    "rules_applied",
+    "withheld",
+    "commitments",
+)
+_WITHHELD_METADATA_KEYS = ("rule", "subject", "count")
+
+
+def _bundle_covenants(source):
+    """Extract top-level akousma covenant metadata without raw covenant prose."""
+    covenant = source.get("covenant")
+    if not isinstance(covenant, dict):
+        return []
+    metadata = {}
+    for key in _COVENANT_METADATA_KEYS:
+        if key not in covenant or covenant[key] is None:
+            continue
+        value = covenant[key]
+        if key == "withheld" and isinstance(value, list):
+            metadata[key] = [
+                {k: item[k] for k in _WITHHELD_METADATA_KEYS if k in item}
+                for item in value
+                if isinstance(item, dict)
+            ]
+        else:
+            metadata[key] = value
+    return [metadata] if metadata else []
 
 
 def encoded(value):
@@ -89,7 +123,7 @@ def export_bundle(store, ids, *, disclosure="private"):
                 evidence_class="generated"
                 if source.get("provenance", {}).get("source_type") == "generated"
                 else "unknown",
-                covenants=[source.get("auditum", {}).get("covenant", {})]
+                covenants=_bundle_covenants(source)
                 if disclosure == "private"
                 else [],
                 transforms=[]
@@ -114,7 +148,17 @@ def export_bundle(store, ids, *, disclosure="private"):
     errors = bundle_manifest_errors(manifest)
     if errors:
         raise ValueError("; ".join(errors))
-    if sum(map(len, payloads.values())) > MAX_BYTES:
+    manifest_bytes = encoded(manifest)
+    if len(manifest_bytes) + sum(map(len, payloads.values())) > MAX_BYTES:
+        raise ValueError("Bundle exceeds 32 MiB")
+    # Include the central directory and compression overhead before publishing.
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", manifest_bytes)
+        for name, data in payloads.items():
+            archive.writestr(name, data)
+    packed_bytes = packed.getvalue()
+    if len(packed_bytes) > MAX_BYTES:
         raise ValueError("Bundle exceeds 32 MiB")
     # Recheck current consent and content after projection, before publication.
     for rid, old in originals.items():
@@ -127,16 +171,12 @@ def export_bundle(store, ids, *, disclosure="private"):
     root = store_root() / "exports"
     root.mkdir(parents=True, exist_ok=True)
     path = root / ("bundle-" + secrets.token_hex(12) + ".zip")
-    with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", encoded(manifest))
-        for name, data in payloads.items():
-            archive.writestr(name, data)
-    return dict(manifest=manifest, archive=str(path), sha256=digest(path.read_bytes()))
+    with path.open("xb") as output:
+        output.write(packed_bytes)
+    return dict(manifest=manifest, archive=str(path), sha256=digest(packed_bytes))
 
 
 def _inspect_bundle(data):
-    import io
-
     if not isinstance(data, bytes) or len(data) > MAX_BYTES:
         raise ValueError("Bundle exceeds 32 MiB")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:

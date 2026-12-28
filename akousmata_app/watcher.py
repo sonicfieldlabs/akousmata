@@ -22,7 +22,8 @@ _STATE: dict[str, Any] = {
     "last_lint_at": None,
     "last_lint_issues": None,
     "last_error": None,
-    "cursor": {"created_at": _EPOCH, "akousma_id": ""},
+    "derivative_grants_pending_review": 0,
+    "cursor": {"created_at": _EPOCH, "akousma_id": "", "sequence": 0},
     "dead_letter": [],
 }
 _STOP = threading.Event()
@@ -66,35 +67,38 @@ def _process_lock(*, blocking: bool = True):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _load_state() -> tuple[str, str, list[dict[str, Any]]]:
+def _load_state() -> tuple[str, str, list[dict[str, Any]], int]:
     path = _state_path()
     if not path.exists():
-        return _EPOCH, "", []
+        return _EPOCH, "", [], 0
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         cursor = value.get("cursor") if isinstance(value, dict) else {}
-        created_at = str((cursor or {}).get("created_at") or _EPOCH)
-        akousma_id = str((cursor or {}).get("akousma_id") or "")
+        if not isinstance(cursor, dict):
+            cursor = {}
+        created_at = str(cursor.get("created_at") or _EPOCH)
+        akousma_id = str(cursor.get("akousma_id") or "")
         raw_dl = value.get("dead_letter") if isinstance(value, dict) else []
         dead_letter = [item for item in raw_dl if isinstance(item, dict)][-_DEAD_LETTER_LIMIT:] if isinstance(raw_dl, list) else []
-        return created_at, akousma_id, dead_letter
+        sequence = cursor.get("sequence", 0)
+        return created_at, akousma_id, dead_letter, sequence if type(sequence) is int and sequence >= 0 else 0
     except (OSError, json.JSONDecodeError):
-        return _EPOCH, "", []
+        return _EPOCH, "", [], 0
 
 
 def _load_cursor() -> tuple[str, str]:
-    created_at, akousma_id, _ = _load_state()
+    created_at, akousma_id, _, _ = _load_state()
     return created_at, akousma_id
 
 
-def _save_cursor(created_at: str, akousma_id: str, dead_letter: list[dict[str, Any]] | None = None) -> None:
+def _save_cursor(created_at: str, akousma_id: str, dead_letter: list[dict[str, Any]] | None = None, *, sequence: int = 0) -> None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     dl = list(dead_letter[-_DEAD_LETTER_LIMIT:]) if dead_letter is not None else _load_state()[2]
     payload = {
-        "version": "0.2",
+        "version": "0.3",
         "updated_at": _now(),
-        "cursor": {"created_at": created_at, "akousma_id": akousma_id},
+        "cursor": {"created_at": created_at, "akousma_id": akousma_id, "sequence": sequence},
         "dead_letter": dl,
     }
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
@@ -139,32 +143,38 @@ def run_once(*, lint: bool = False, batch_size: int = 100, blocking: bool = True
             if not acquired:
                 with _LOCK:
                     return {"ingested": 0, "skipped": True, "cursor": dict(_STATE["cursor"]), "lint": None}
-            cursor_at, cursor_id, dead_letter = _load_state()
+            cursor_at, cursor_id, dead_letter, sequence = _load_state()
             ingested = 0
             failed = 0
             diary_days: set[str] = set()
             store = open_store()
             try:
                 from akousmata_app.derivatives import recover_derivatives
-                recover_derivatives(store)
+                recovery = recover_derivatives(store)
                 from akousmata_app.research import proposals
                 pending_research = proposals.reconcile(store, limit=min(100, max(1, batch_size)))
                 with _LOCK:
+                    _STATE["derivative_grants_pending_review"] = recovery["reauthorization_required"]
                     _STATE["research_pending"] = pending_research
                     _STATE["last_research_reconcile_at"] = _now()
-                while True:
-                    if hasattr(store, "changed_since"):
-                        try:
-                            fresh = store.changed_since(cursor_at, after_id=cursor_id, limit=batch_size)
-                        except TypeError:
-                            fresh = store.changed_since(cursor_at, limit=batch_size)
-                    else:
-                        fresh = []
+                if batch_size <= 0:
+                    raise ValueError("Watcher batch_size must be positive")
+                horizon = store.change_sequence()
+                while sequence < horizon:
+                    fresh = store.changes_since(sequence, limit=batch_size)
                     if not fresh:
                         break
-                    for record in fresh:
+                    for change in fresh:
+                        if change["sequence"] > horizon:
+                            break
+                        sequence = change["sequence"]
+                        if change["event"] not in ("record", "overlay"):
+                            continue
+                        record_id = change["akousma_id"]
+                        record = store.get(record_id)
+                        if record is None:
+                            continue
                         created_at = str(record.get("created_at") or cursor_at)
-                        record_id = str(record.get("akousma_id") or "")
                         try:
                             wiki.ingest(store, record_id)
                             ingested += 1
@@ -183,7 +193,7 @@ def run_once(*, lint: bool = False, batch_size: int = 100, blocking: bool = True
                             dead_letter = dead_letter[-_DEAD_LETTER_LIMIT:]
                         if (created_at, record_id) > (cursor_at, cursor_id):
                             cursor_at, cursor_id = created_at, record_id
-                    _save_cursor(cursor_at, cursor_id, dead_letter)
+                    _save_cursor(cursor_at, cursor_id, dead_letter, sequence=sequence)
                     if len(fresh) < batch_size:
                         break
                 for day in sorted(day for day in diary_days if day):
@@ -205,7 +215,7 @@ def run_once(*, lint: bool = False, batch_size: int = 100, blocking: bool = True
             return {
                 "ingested": ingested,
                 "failed": failed,
-                "cursor": {"created_at": cursor_at, "akousma_id": cursor_id},
+                "cursor": {"created_at": cursor_at, "akousma_id": cursor_id, "sequence": sequence},
                 "lint": lint_report,
             }
     finally:
@@ -235,14 +245,14 @@ def start(*, ingest_seconds: float = 60.0, lint_minutes: float = 30.0) -> None:
     with _LOCK:
         if _THREAD is not None and _THREAD.is_alive():
             return
-        cursor_at, cursor_id, dead_letter = _load_state()
+        cursor_at, cursor_id, dead_letter, sequence = _load_state()
         _STOP.clear()
         _STATE.update(
             {
                 "enabled": True,
                 "started_at": _now(),
                 "last_error": None,
-                "cursor": {"created_at": cursor_at, "akousma_id": cursor_id},
+                "cursor": {"created_at": cursor_at, "akousma_id": cursor_id, "sequence": sequence},
                 "dead_letter": list(dead_letter),
                 "ingest_seconds": ingest_seconds,
                 "lint_minutes": lint_minutes,

@@ -19,7 +19,6 @@ wiki drift: orphan pages, missing pages, dangling wikilinks).
 """
 from __future__ import annotations
 
-import json
 import re
 import time
 from datetime import date
@@ -27,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from akousmata_app.paths import safe_component, wiki_root
-from akousmata_app.records import summary_line
+from akousmata_app.records import effective_record, effective_tags, list_records, summary_line
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -69,6 +68,11 @@ def log_append(operation: str, subject: str, note: str = "") -> None:
 
 def record_page(store, record: dict[str, Any]) -> str:
     rid = record["akousma_id"]
+    # Only fold an actual local base. A caller can also supply a restricted
+    # publication projection that must never be expanded from the owner store.
+    if ("projection_contract" not in record and hasattr(store, "list_overlays")
+            and record == store.get(rid)):
+        record = effective_record(store, rid, base=record)
     provenance = record.get("provenance") or {}
     audio = record.get("audio") or {}
     lineage = record.get("lineage") or {}
@@ -238,7 +242,7 @@ def record_page(store, record: dict[str, Any]) -> str:
 
 
 def tag_page(store, tag: str) -> str:
-    records = store.query(tag=tag, limit=500)
+    records = list_records(store, tag=tag, limit=500)
     lines = [f"# tag: {tag}", "", f"{len(records)} memories carry this tag.", ""]
     for record in records:
         lines.append(f"- [[record:{record['akousma_id']}|{summary_line(record)[:90]}]] ({record.get('created_at', '?')[:10]})")
@@ -247,9 +251,8 @@ def tag_page(store, tag: str) -> str:
 
 def build_index(store) -> str:
     dirs = _dirs()
-    rows = store.conn.execute("SELECT record FROM akousmata ORDER BY created_at DESC").fetchall()
-    records = [json.loads(r["record"]) for r in rows]
-    tags = store.tags() if hasattr(store, "tags") else []
+    records = list_records(store, limit=-1)
+    tags = effective_tags(store)
     topics = sorted(p.stem for p in dirs["topics"].glob("*.md"))
     lines = [
         "# akousmata — index",
@@ -272,16 +275,22 @@ def build_index(store) -> str:
 def ingest(store, akousma_id: str) -> dict[str, Any]:
     """One record arrives (or changes): refresh its page, its tag pages, and
     the index; log the pass. A single ingest may touch many pages."""
-    record = store.get(akousma_id)
+    record = effective_record(store, akousma_id)
     if record is None:
         raise KeyError(f"akousma not found: {akousma_id}")
     record_id = safe_component(str(record["akousma_id"]), label="akousma id")
     dirs = _dirs()
     touched = []
     page = dirs["records"] / f"{record_id}.md"
+    previous_tags = []
+    if page.is_file():
+        for line in page.read_text(encoding="utf-8").splitlines():
+            if line.startswith("- tags: "):
+                previous_tags = re.findall(r"\[\[tag:[^|]+\|([^\]]+)\]\]", line)
+                break
     page.write_text(record_page(store, record), encoding="utf-8")
     touched.append(str(page.relative_to(dirs["root"])))
-    for tag in record.get("tags") or []:
+    for tag in dict.fromkeys([*previous_tags, *(record.get("tags") or [])]):
         path = dirs["tags"] / f"{slugify(tag)}.md"
         path.write_text(tag_page(store, tag), encoding="utf-8")
         touched.append(str(path.relative_to(dirs["root"])))
@@ -296,14 +305,13 @@ def rebuild(store) -> dict[str, Any]:
     Topic pages (research output) are preserved — they are synthesis, not
     derivation."""
     dirs = _dirs()
-    rows = store.conn.execute("SELECT record FROM akousmata").fetchall()
-    records = [json.loads(r["record"]) for r in rows]
+    records = list_records(store, limit=-1)
     known_ids = set()
     for record in records:
         record_id = safe_component(str(record["akousma_id"]), label="akousma id")
         known_ids.add(record_id)
         (dirs["records"] / f"{record_id}.md").write_text(record_page(store, record), encoding="utf-8")
-    tags = store.tags() if hasattr(store, "tags") else []
+    tags = effective_tags(store)
     known_tags = set()
     for item in tags:
         slug = slugify(item["tag"])
@@ -335,7 +343,7 @@ def lint(store) -> dict[str, Any]:
     record_pages = {p.stem for p in dirs["records"].glob("*.md")}
     report["missing_record_pages"] = sorted(ids - record_pages)
     report["orphan_record_pages"] = sorted(record_pages - ids)
-    tag_slugs = {slugify(t["tag"]) for t in (store.tags() if hasattr(store, "tags") else [])}
+    tag_slugs = {slugify(t["tag"]) for t in effective_tags(store)}
     tag_pages = {p.stem for p in dirs["tags"].glob("*.md")}
     report["orphan_tag_pages"] = sorted(tag_pages - tag_slugs)
     topic_slugs = {p.stem for p in dirs["topics"].glob("*.md")}
@@ -388,7 +396,7 @@ def diary_digest(store, day: str) -> str:
     gained that day — the listening diary as a maintained wiki layer."""
     day = date.fromisoformat(day).isoformat()
     dirs = _dirs()
-    records = store.query(since=f"{day}T00:00:00Z", until=f"{day}T23:59:59Z", limit=500)
+    records = list_records(store, since=f"{day}T00:00:00Z", until=f"{day}T23:59:59Z", limit=500)
     diary_entries = []
     other = []
     for record in records:
