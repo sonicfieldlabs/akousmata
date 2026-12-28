@@ -122,6 +122,7 @@ def export_auditum(
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
     external_resolvers: list[str] | None = None,
+    approved_features: list[str] | None = None,
     authority: str | None = None,
     local_only: bool | None = None,
 ) -> dict[str, Any]:
@@ -178,7 +179,10 @@ def export_auditum(
             )
 
     # Only a local owner snapshot may keep unprojected disclosures.
-    local_snapshot = (output_path is None if local_only is None else local_only) and projection == "full"
+    local_snapshot = (
+        (output_path is None if local_only is None else local_only)
+        and projection == "full" and approved_features is None
+    )
     export_kwargs: dict[str, Any] = {
         "target_projection": projection,
         "local_only": local_snapshot,
@@ -188,6 +192,8 @@ def export_auditum(
         "media_release_basis": media_release_basis,
         "strip_audiences": strip_audiences,
         "external_resolvers": external_resolvers,
+        # Feature approvals come only from the host, never from the archive or upload options.
+        "approved_features": approved_features,
         "authority": authority,
     }
 
@@ -254,6 +260,8 @@ def import_auditum(
     """Verify and ingest any ``.auditum`` archive (SFL profile OR external Tier 0).
 
     Verification and policy admission run inside the same store transaction.
+    A verified withdrawal can be the first indexed snapshot. In that case
+    the summary reports revocation_only and canonical media is left untouched.
     """
 
     if not isinstance(payload_bytes, (bytes, bytearray)) or not payload_bytes:

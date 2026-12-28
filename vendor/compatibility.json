@@ -25,9 +25,9 @@
       "distribution": "akousma",
       "version": "0.12.0",
       "wheel": "vendor/akousma-0.12.0-py3-none-any.whl",
-      "sha256": "56f49d97da38c82aabd2555cc43ef61fe2a49fe10eaec441559ce839360b92a5",
+      "sha256": "9d55bc2e232ca98f28126a6d732302518af1ddc3b00e47a9a7603320981c8e11",
       "source_repository": "earworm",
-      "base_commit": "ff5c4ae8a12585552ca6d09700c534a788255b91",
+      "base_commit": "91080088092b23b3c77df9c607437db4e630ab95",
       "build_state": "Built from committed earworm feat/auditum-profile at base_commit (clean worktree) with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
       "published": false
     }
