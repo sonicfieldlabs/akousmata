@@ -164,6 +164,23 @@ def _local_route_path(request: Request) -> str:
     return path
 
 
+_WORKSPACE_HEADER_NAMES = (
+    "x-khipu-workspace",
+    "x-telar-workspace",
+    "x-centaur-workspace",
+    "x-khipu-generation",
+    "x-telar-generation",
+    "x-centaur-generation",
+    "x-khipu-binding",
+    "x-telar-binding",
+    "x-centaur-binding",
+)
+
+
+def _has_workspace_headers(request: Request) -> bool:
+    return any(_header_values(request.headers, name) for name in _WORKSPACE_HEADER_NAMES)
+
+
 def _workspace_bound_read(request: Request) -> bool:
     if request.method.upper() not in {"GET", "HEAD"}:
         return False
@@ -176,8 +193,6 @@ def _workspace_bound_read(request: Request) -> bool:
 
 
 def _workspace_binding_rejection(request: Request) -> JSONResponse | None:
-    if not (_WORKSPACE_ID and _WORKSPACE_GENERATION):
-        return None
     try:
         supplied = (
             _compat_header(request.headers, "x-khipu-workspace", "x-telar-workspace", "x-centaur-workspace"),
@@ -185,7 +200,9 @@ def _workspace_binding_rejection(request: Request) -> JSONResponse | None:
             _compat_header(request.headers, "x-khipu-binding", "x-telar-binding", "x-centaur-binding"),
         )
     except ValueError:
-        supplied = None
+        return JSONResponse(status_code=409, content={"detail": "akousmata refused conflicting workspace binding headers"})
+    if not (_WORKSPACE_ID and _WORKSPACE_GENERATION):
+        return None
     if supplied != (_WORKSPACE_ID, _WORKSPACE_GENERATION, _WORKSPACE_BINDING):
         return JSONResponse(status_code=409, content={"detail": "akousmata refused a stale or mismatched workspace binding"})
     return None
@@ -201,7 +218,11 @@ async def workspace_admission(request: Request, call_next):
     rejection = _REQUEST_BOUNDARY.reject(request)
     if rejection is not None:
         return rejection
-    if request.method.upper() not in {"GET", "HEAD", "OPTIONS"} or _workspace_bound_read(request):
+    if (
+        request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        or _workspace_bound_read(request)
+        or _has_workspace_headers(request)
+    ):
         ws_rejection = _workspace_binding_rejection(request)
         if ws_rejection is not None:
             return ws_rejection

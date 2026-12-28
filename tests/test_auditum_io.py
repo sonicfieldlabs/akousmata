@@ -1163,6 +1163,41 @@ class AuditumIOTests(unittest.TestCase):
         self.assertIn("older recording", (root / "index.md").read_text())
         self.assertNotIn(self.parent_id, (root / "tags/rain.md").read_text())
 
+    def test_set_consent_restricted_blocks_archive_detail_and_media_playback(self):
+        from akousmata_app.records import set_consent
+
+        with open_store() as store:
+            exp = export_auditum(store, self.parent_id, projection="full", include_audio=True)
+            imp = import_auditum(store, exp["archive_bytes"])
+            gid = imp["genesis_id"]
+            store.approve_auditum_media(
+                imp["archive_sha256"], audience="owner_local", local_snapshot=True
+            )
+
+        # Before restriction: detail marks playable=True and media endpoint serves full WAV bytes
+        before_detail = self.client.get(f"/api/auditum/{gid}")
+        self.assertEqual(before_detail.status_code, 200)
+        self.assertTrue(before_detail.json()["media"][0]["playable"])
+        self.assertIn("media_url", before_detail.json()["media"][0])
+        before_media = self.client.get(f"/api/auditum/{gid}/media/m0")
+        self.assertEqual(before_media.status_code, 200)
+        self.assertEqual(before_media.content, self.wav_bytes)
+
+        # Restrict canonical consent -> both detail and media playback must refuse immediately
+        with open_store() as store:
+            set_consent(store, self.parent_id, "restricted", "withdrawn by steward")
+
+        after_detail = self.client.get(f"/api/auditum/{gid}")
+        self.assertEqual(after_detail.status_code, 200)
+        media_item = after_detail.json()["media"][0]
+        self.assertFalse(media_item["playable"])
+        self.assertNotIn("media_url", media_item)
+        self.assertIn("restricts audio playback", media_item.get("playback_denial", ""))
+
+        after_media = self.client.get(f"/api/auditum/{gid}/media/m0")
+        self.assertEqual(after_media.status_code, 403)
+        self.assertNotIn(self.wav_bytes[:16], after_media.content)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -692,3 +692,213 @@ def test_path_shaped_ids_scrubbed_and_malformed_raw_audio_policy_fails_closed(
     assert col["members"][3]["status"] == "unavailable"
     assert "logical_ids" not in col["members"][3]
     store.close()
+
+
+def test_workspace_headers_enforced_on_all_constellations_and_tags_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conflicting duplicate or mismatched workspace headers across all three header families
+    (X-Khipu-*, X-Telar-*, X-Centaur-*) must return 409 on GET /api/constellations and
+    GET /api/tags across both standalone and mounted /library/api/* surfaces."""
+    store_dir = tmp_path / "store"
+    monkeypatch.setenv("AKOUSMATA_PATH", str(store_dir))
+    monkeypatch.setattr(server, "_REQUEST_BOUNDARY", RequestBoundary())
+
+    parent = FastAPI()
+    parent.mount("/library", app)
+    surfaces = [(app, ""), (parent, "/library")]
+
+    # Test both workspace mode (binding configured) and standalone mode (conflicting headers still 409)
+    for ws_id, ws_gen in (("ws_all_routes_001", "gen-all-1"), (None, None)):
+        monkeypatch.setattr(server, "_WORKSPACE_ID", ws_id)
+        monkeypatch.setattr(server, "_WORKSPACE_GENERATION", ws_gen)
+        for target_app, prefix in surfaces:
+            client = TestClient(target_app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+            for route in (f"{prefix}/api/constellations", f"{prefix}/api/tags"):
+                # Conflicting duplicate headers across all three families
+                for family in ("X-Khipu", "X-Telar", "X-Centaur"):
+                    dup_ws = [
+                        (f"{family}-Workspace", "ws_all_routes_001"),
+                        (f"{family}-Workspace", "ws_conflict"),
+                        (f"{family}-Generation", "gen-all-1"),
+                        (f"{family}-Binding", server._WORKSPACE_BINDING),
+                    ]
+                    assert client.get(route, headers=dup_ws).status_code == 409, (ws_id, route, family)
+                    dup_gen = [
+                        (f"{family}-Workspace", "ws_all_routes_001"),
+                        (f"{family}-Generation", "gen-all-1"),
+                        (f"{family}-Generation", "gen-conflict"),
+                        (f"{family}-Binding", server._WORKSPACE_BINDING),
+                    ]
+                    assert client.get(route, headers=dup_gen).status_code == 409, (ws_id, route, family)
+                # Cross-family conflict
+                cross = {
+                    "X-Khipu-Workspace": "ws_all_routes_001",
+                    "X-Centaur-Workspace": "ws_other",
+                }
+                assert client.get(route, headers=cross).status_code == 409
+                if ws_id:
+                    # Partial / mismatched binding in workspace mode -> 409
+                    assert client.get(route, headers={"X-Khipu-Workspace": ws_id}).status_code == 409
+                    # Exact valid binding -> 200
+                    valid = {
+                        "X-Khipu-Workspace": ws_id,
+                        "X-Khipu-Generation": ws_gen,
+                        "X-Khipu-Binding": server._WORKSPACE_BINDING,
+                    }
+                    assert client.get(route, headers=valid).status_code == 200
+
+
+def test_collection_validation_allowlists_relative_paths_and_huge_durations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty/unknown raw_audio_policy and privacy_mode fail closed; relative path logical IDs
+    are stripped across all member statuses; 1e308 and 10**500 durations omit duration_ms cleanly."""
+    store_dir = tmp_path / "store"
+    monkeypatch.setenv("AKOUSMATA_PATH", str(store_dir))
+    monkeypatch.setattr(server, "_REQUEST_BOUNDARY", RequestBoundary())
+    monkeypatch.setattr(server, "_WORKSPACE_ID", None)
+    store = AkousmataStore(store_dir)
+
+    # 1. Empty / unknown raw_audio_policy, privacy_mode, consent -> fail closed (withheld)
+    for bad_field, bad_val in (
+        ("raw_audio_policy", ""),
+        ("raw_audio_policy", "unknown_policy"),
+        ("raw_audio_policy", "withheld"),
+        ("raw_audio_policy", "deleted"),
+        ("privacy_mode", ""),
+        ("privacy_mode", "unknown_mode"),
+        ("privacy_mode", "private"),
+        ("consent", ""),
+        ("consent", ["owned"]),
+        ("permission", "unknown"),
+    ):
+        rec = new_akousma(
+            originating_app="oida",
+            origin="file",
+            audio={"asset_id": "a_pol", "content_hash": "1" * 64, "duration_seconds": 1.0},
+            extensions={"custom": {bad_field: bad_val}},
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        assert constellations._collection_record_snapshot_eligible(rec) is False, (bad_field, bad_val)
+
+    # 2. Relative path IDs across present, forgotten, unavailable, withheld statuses
+    rel_present = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Relative present",
+        audio={"asset_id": "a_rel_p", "content_hash": "2" * 64, "duration_seconds": 1.0},
+    )
+    rel_present["akousma_id"] = "../secret.wav"
+    rel_present["provenance"]["consent_status"] = "owned"
+    store.put(rel_present)
+
+    rel_sub = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Relative subdir",
+        audio={"asset_id": "a_rel_s", "content_hash": "3" * 64, "duration_seconds": 1.0},
+    )
+    rel_sub["akousma_id"] = "sub/id"
+    rel_sub["provenance"]["consent_status"] = "owned"
+    store.put(rel_sub)
+
+    rel_forgotten = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Relative forgotten",
+        audio={"asset_id": "a_rel_f", "content_hash": "4" * 64, "duration_seconds": 1.0},
+    )
+    rel_forgotten["akousma_id"] = "./clip.wav"
+    rel_forgotten["provenance"]["consent_status"] = "owned"
+    store.put(rel_forgotten)
+    store.forget("./clip.wav")
+
+    # 3. Overflowing duration_seconds: 1e308 and 10**500
+    huge_float = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Huge float duration",
+        audio={"asset_id": "a_huge_f", "content_hash": "5" * 64, "duration_seconds": 1e308},
+    )
+    huge_float["provenance"]["consent_status"] = "owned"
+    id_huge_f = store.put(huge_float)
+
+    huge_int = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Huge int duration",
+        audio={"asset_id": "a_huge_i", "content_hash": "6" * 64, "duration_seconds": 10**500},
+    )
+    huge_int["provenance"]["consent_status"] = "owned"
+    id_huge_i = store.put(huge_int)
+
+    empty_pol = new_akousma(
+        originating_app="oida",
+        origin="file",
+        summary="Empty raw_audio_policy",
+        audio={"asset_id": "a_empty_pol", "content_hash": "7" * 64, "duration_seconds": 1.0},
+        extensions={"oida": {"raw_audio_policy": ""}},
+    )
+    empty_pol["provenance"]["consent_status"] = "owned"
+    id_empty_pol = store.put(empty_pol)
+
+    con = constellations.create(
+        "Edge Walk",
+        "Validation edge cases",
+        ["../secret.wav", "sub/id", "./clip.wav", "../missing.wav", id_huge_f, id_huge_i, id_empty_pol],
+    )
+    col = constellations.export_auditum_collection(store, con)
+    auditum.validate_collection(col)
+
+    raw_json = json.dumps(col, allow_nan=False)
+    for leaked in ("../secret.wav", "sub/id", "./clip.wav", "../missing.wav"):
+        assert leaked not in raw_json
+
+    by_idx = col["members"]
+    assert by_idx[0]["status"] in ("present", "withheld") and "logical_ids" not in by_idx[0]
+    assert by_idx[1]["status"] in ("present", "withheld") and "logical_ids" not in by_idx[1]
+    assert by_idx[2]["status"] == "forgotten" and "logical_ids" not in by_idx[2]
+    assert by_idx[3]["status"] == "unavailable" and "logical_ids" not in by_idx[3]
+    assert by_idx[4]["status"] == "present" and "duration_ms" not in by_idx[4]
+    assert by_idx[5]["status"] in ("present", "withheld") and "duration_ms" not in by_idx[5]
+    assert by_idx[6]["status"] == "withheld" and "logical_ids" not in by_idx[6]
+
+    # Also test 10**500 AND relative path IDs directly on already-indexed present members
+    monkeypatch.setattr(
+        store,
+        "canonical_auditum_for",
+        lambda aid: (
+            {"genesis_id": "sha256:" + "a" * 64, "head_ids": ["sha256:" + "b" * 64]}
+            if aid in {id_huge_i, "../secret.wav", "sub/id"}
+            else None
+        ),
+    )
+    col_indexed = constellations.export_auditum_collection(
+        store,
+        {
+            "id": "con_huge_direct",
+            "name": "Huge Direct",
+            "note": "",
+            "akousma_ids": [id_huge_i, "../secret.wav", "sub/id"],
+        },
+    )
+    auditum.validate_collection(col_indexed)
+    assert col_indexed["members"][0]["status"] == "present"
+    assert "duration_ms" not in col_indexed["members"][0]
+    assert col_indexed["members"][1]["status"] == "present"
+    assert "logical_ids" not in col_indexed["members"][1]
+    assert col_indexed["members"][2]["status"] == "present"
+    assert "logical_ids" not in col_indexed["members"][2]
+    assert "../secret.wav" not in json.dumps(col_indexed)
+    assert "sub/id" not in json.dumps(col_indexed)
+    store.close()
+
+    # Also verify HTTP route returns 200 with valid strict JSON (no HTTP 500 on 10**500 or inf on 1e308)
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    resp = client.get(f"/api/constellations/{con['id']}/auditum-collection")
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()["collection"]
+    auditum.validate_collection(payload)
+    assert "duration_ms" not in payload["members"][4]
+    assert "duration_ms" not in payload["members"][5]

@@ -23,7 +23,7 @@ from akousmata_app.acoustic.catalog import allowed as acoustic_allowed
 from akousmata_app.exports import exportable
 from akousmata_app.records import card, effective_record, summary_line
 
-_PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted"})
+_PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted", "incognito"})
 _RAW_COVENANT_PROSE_KEYS = frozenset({"prose", "body", "full_text", "rules_text", "raw_text"})
 
 _TOKEN_RE = re.compile(r"[a-zà-öø-ÿ]{3,}")
@@ -197,7 +197,7 @@ def similar(store, akousma_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
 def _is_private_scope(obj: Any) -> bool:
     if not isinstance(obj, dict):
         return False
-    for key in ("privacy", "visibility", "disclosure", "audience"):
+    for key in ("privacy", "visibility", "disclosure", "audience", "scope"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip().lower() in _PRIVATE_SCOPE_VALUES:
             return True
@@ -407,7 +407,17 @@ def _safe_canonical_label(store, record: dict[str, Any]) -> str:
             text = " ".join(candidate.split())
             if text and not unsafe_text(text) and not has_inline_audio_payload(text):
                 return text[:256]
-    if aid and not unsafe_text(aid) and not has_inline_audio_payload(aid):
+    if (
+        aid
+        and aid == aid.strip()
+        and "/" not in aid
+        and "\\" not in aid
+        and ".." not in aid
+        and not aid.startswith(".")
+        and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in aid)
+        and not unsafe_text(aid)
+        and not has_inline_audio_payload(aid)
+    ):
         return _safe_public_label(f"Akousma {aid}", fallback="Untitled encounter")
     return "Untitled encounter"
 

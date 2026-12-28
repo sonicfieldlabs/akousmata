@@ -145,12 +145,22 @@ def resolve(store, constellation: dict[str, Any]) -> dict[str, Any]:
     return {**constellation, "members": members, "playable_count": playable}
 
 
+_ALLOWED_PRIVACY_MODES = frozenset({"session", "saved", "shared", "public", "standard"})
+_ALLOWED_RAW_AUDIO_POLICIES = frozenset({
+    "saved", "external_ref", "temp", "not_stored", "retained", "external", "keep",
+})
+_ALLOWED_CONSENT_STATUS_VALUES = frozenset({"owned", "licensed", "public_domain"})
+_ALLOWED_PERMISSION_VALUES = frozenset({
+    "owned", "licensed", "public_domain", "granted", "allowed", "allow", "explicit", "ok",
+})
+
+
 def _is_private_scope(obj: Any) -> bool:
     if not isinstance(obj, dict):
         return False
-    for key in ("privacy", "visibility", "disclosure", "audience"):
+    for key in ("privacy", "visibility", "disclosure", "audience", "scope"):
         val = obj.get(key)
-        if isinstance(val, str) and val.strip().lower() in {"private", "owner_local", "restricted"}:
+        if isinstance(val, str) and val.strip().lower() in {"private", "owner_local", "restricted", "incognito"}:
             return True
     return obj.get("private") is True or obj.get("restricted") is True
 
@@ -158,18 +168,18 @@ def _is_private_scope(obj: Any) -> bool:
 def _has_restricted_privacy_policy(value: Any) -> bool:
     if isinstance(value, dict):
         for key, item in value.items():
-            if key == "privacy_mode" and (not isinstance(item, str) or item == "incognito"):
-                return True
-            if key == "raw_audio_policy" and (
-                not isinstance(item, str) or item in {"withheld", "deleted"}
-            ):
-                return True
-            if (
-                key in {"consent", "consent_status", "permission"}
-                and isinstance(item, str)
-                and item in {"denied", "revoked", "withheld", "restricted"}
-            ):
-                return True
+            if key == "privacy_mode":
+                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_PRIVACY_MODES:
+                    return True
+            elif key == "raw_audio_policy":
+                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_RAW_AUDIO_POLICIES:
+                    return True
+            elif key == "consent_status":
+                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_CONSENT_STATUS_VALUES:
+                    return True
+            elif key in {"consent", "permission"}:
+                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_PERMISSION_VALUES:
+                    return True
             if _has_restricted_privacy_policy(item):
                 return True
     elif isinstance(value, list):
@@ -258,7 +268,17 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
     from akousma.auditum_bridge import _normalize_rfc3339, akousma_to_auditum, has_inline_audio_payload
 
     def _safe_logical_ids(raw_id: str, prefix: str) -> list[str] | None:
-        if not isinstance(raw_id, str) or not raw_id or unsafe_text(raw_id) or has_inline_audio_payload(raw_id):
+        if not isinstance(raw_id, str) or not raw_id or raw_id != raw_id.strip():
+            return None
+        if (
+            "/" in raw_id
+            or "\\" in raw_id
+            or ".." in raw_id
+            or raw_id.startswith(".")
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_id)
+        ):
+            return None
+        if unsafe_text(raw_id) or has_inline_audio_payload(raw_id):
             return None
         urn = f"{prefix}{raw_id}"
         if unsafe_text(urn) or has_inline_audio_payload(urn):
@@ -306,7 +326,10 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
             })
             continue
 
-        indexed = store.canonical_auditum_for(akousma_id)
+        try:
+            indexed = store.canonical_auditum_for(akousma_id)
+        except (ValueError, OverflowError, auditum.AuditumError):
+            indexed = None
         if indexed and indexed.get("genesis_id") and indexed.get("head_ids"):
             gid = indexed["genesis_id"]
             heads = list(indexed["head_ids"])
@@ -346,8 +369,21 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
         if safe_member_lids is not None:
             m_entry["logical_ids"] = safe_member_lids
         dur = (record.get("audio") or {}).get("duration_seconds")
-        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(float(dur)) and dur >= 0:
-            m_entry["duration_ms"] = round(float(dur) * 1000.0, 3)
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+            try:
+                dur_f = float(dur)
+                dur_ms = round(dur_f * 1000.0, 3)
+            except (OverflowError, ValueError):
+                dur_f = None
+                dur_ms = None
+            if (
+                dur_f is not None
+                and dur_ms is not None
+                and math.isfinite(dur_f)
+                and math.isfinite(dur_ms)
+                and dur_ms >= 0
+            ):
+                m_entry["duration_ms"] = dur_ms
         members.append(m_entry)
 
     if not members:
@@ -356,7 +392,7 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
     cid = str(constellation["id"])
     title_fallback = (
         f"Constellation {cid}"[:512]
-        if not unsafe_text(cid) and not has_inline_audio_payload(cid)
+        if _safe_logical_ids(cid, "urn:sfl:akousmata:constellation:") is not None
         else "Untitled constellation"
     )
     safe_title = _sanitize_collection_text(

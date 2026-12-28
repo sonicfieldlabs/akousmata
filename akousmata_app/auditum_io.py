@@ -80,8 +80,40 @@ def _check_spectral_grant(store, record, media_sha):
     authorized_bundle(store, rid)
 
 
+_PLAYABLE_CONSENT_STATUS_VALUES = frozenset({"owned", "licensed", "public_domain", "unknown"})
+_PLAYABLE_PERMISSION_VALUES = frozenset({
+    "owned", "licensed", "public_domain", "unknown", "granted", "allowed", "allow", "explicit", "ok",
+})
+_PLAYABLE_PRIVACY_MODES = frozenset({"session", "saved", "shared", "public", "standard"})
+_PLAYABLE_RAW_AUDIO_POLICIES = frozenset({"saved", "external_ref", "retained", "external", "keep"})
+
+
+def _record_restricts_audio_playback(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "consent_status":
+                if not isinstance(item, str) or item.strip().lower() not in _PLAYABLE_CONSENT_STATUS_VALUES:
+                    return True
+            elif key in {"consent", "permission"}:
+                if not isinstance(item, str) or item.strip().lower() not in _PLAYABLE_PERMISSION_VALUES:
+                    return True
+            elif key == "privacy_mode":
+                if not isinstance(item, str) or item.strip().lower() not in _PLAYABLE_PRIVACY_MODES:
+                    return True
+            elif key == "raw_audio_policy":
+                if not isinstance(item, str) or item.strip().lower() not in _PLAYABLE_RAW_AUDIO_POLICIES:
+                    return True
+            if _record_restricts_audio_playback(item):
+                return True
+    elif isinstance(value, list):
+        return any(_record_restricts_audio_playback(v) for v in value)
+    return False
+
+
 def _playback_policy(store, summary, layers, entry, *, audience=None, now_utc=None):
     from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+    from akousmata_app.records import effective_record
+
     digest = entry["sha256"]
     allowed, revoked = store.media_authorization(
         summary, layers, digest, audience=audience, evaluation_time=now_utc,
@@ -98,13 +130,32 @@ def _playback_policy(store, summary, layers, entry, *, audience=None, now_utc=No
         declared = meta.get("content_hash")
         if declared is not None and (not isinstance(declared, str) or declared.removeprefix("sha256:") != digest):
             return False, "Designated media digest mismatch", [], revoked
+    if isinstance(profile, dict) and _record_restricts_audio_playback(profile):
+        return False, "Archive consent or privacy policy restricts audio playback", [], revoked
+    linked: set[str] = set()
+    if isinstance(summary.get("akousma_id"), str) and summary["akousma_id"]:
+        linked.add(summary["akousma_id"])
+    if isinstance(profile, dict) and isinstance(profile.get("akousma_id"), str) and profile["akousma_id"]:
+        linked.add(profile["akousma_id"])
+    for value in summary["logical_ids"]:
+        if isinstance(value, str) and value.startswith("urn:sfl:akousma:"):
+            rid = value.removeprefix("urn:sfl:akousma:")
+            if rid:
+                linked.add(rid)
+    for rid in sorted(linked):
+        if store.forgotten(rid) is not None:
+            return False, "Linked memory has been forgotten", [], revoked
+        local = store.get(rid)
+        if local is not None:
+            eff = effective_record(store, rid, base=local) or local
+            if _record_restricts_audio_playback(local) or (
+                eff is not local and _record_restricts_audio_playback(eff)
+            ):
+                return False, "Canonical consent or privacy policy restricts audio playback", [], revoked
     try:
         _check_spectral_grant(store, profile, digest)
-        linked = {summary.get("akousma_id"), *(value.removeprefix("urn:sfl:akousma:")
-                  for value in summary["logical_ids"] if value.startswith("urn:sfl:akousma:"))}
-        for rid in linked:
-            if rid:
-                _check_spectral_grant(store, {"akousma_id": rid}, digest)
+        for rid in sorted(linked):
+            _check_spectral_grant(store, {"akousma_id": rid}, digest)
     except (ValueError, KeyError) as exc:
         return False, str(exc), [], revoked
     return True, None, allowed, revoked
