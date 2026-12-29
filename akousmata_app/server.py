@@ -2065,6 +2065,7 @@ def auditum_detail(
     genesis_id: str,
     request: Request,
     audience: str | None = None,
+    allow_unverified_external_policy: bool = False,
 ) -> dict[str, Any]:
     from akousmata_app.auditum_io import inspect_auditum
 
@@ -2075,6 +2076,7 @@ def auditum_detail(
                 genesis_id,
                 audience=audience,
                 root_path=request.scope.get("root_path") or "",
+                allow_unverified_external_policy=allow_unverified_external_policy,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2087,12 +2089,18 @@ def auditum_detail(
     "/api/auditum/{genesis_id}/descendants",
     dependencies=[Depends(_require_workspace_binding)],
 )
-def auditum_descendants_route(genesis_id: str) -> dict[str, Any]:
+def auditum_descendants_route(
+    genesis_id: str,
+    allow_unverified_external_policy: bool = False,
+) -> dict[str, Any]:
     from akousmata_app.auditum_io import AUDITUM_IO_CONTRACT
 
     try:
         with open_store() as store:
-            items = store.auditum_descendants(genesis_id)
+            items = store.auditum_descendants(
+                genesis_id,
+                allow_unverified_external_policy=allow_unverified_external_policy,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -2112,6 +2120,7 @@ class AuditumCollectionBody(BaseModel):
     collection_kind: str = Field(default="constellation", max_length=64)
     akousma_ids: list[str] = Field(default_factory=list, max_length=500)
     genesis_ids: list[str] = Field(default_factory=list, max_length=500)
+    allow_unverified_external_policy: StrictBool = False
 
 
 @app.post(
@@ -2131,6 +2140,7 @@ def auditum_collection_export(body: AuditumCollectionBody) -> dict[str, Any]:
                 collection_kind=body.collection_kind,
                 akousma_ids=body.akousma_ids,
                 genesis_ids=body.genesis_ids,
+                allow_unverified_external_policy=body.allow_unverified_external_policy,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -386,3 +386,371 @@ def test_static_auditum_ui_hygiene_and_syntax() -> None:
     assert "safeMediaUrl(" in auditum_section
     assert 'projSel.value = "redacted";' in js
     assert js.count("innerHTML") == 4
+
+
+def test_derivation_backfill_commits_cleanly_and_persists_forget(tmp_path: Path) -> None:
+    """Finding 1: backfill must not leave conn.in_transaction=True and swallow forget_auditum()."""
+    store_dir = tmp_path / "store"
+    src_bundle = tmp_path / "src.auditum.d"
+    _, _, src_gid = auditum.init_bundle(src_bundle, subject="Backfill source")
+    src_packed = tmp_path / "src.auditum"
+    auditum.pack(src_bundle, src_packed)
+
+    child_bundle = tmp_path / "child.auditum.d"
+    _, _, child_gid = auditum.init_bundle(child_bundle, subject="Backfill child")
+    auditum.append_layer(
+        child_bundle,
+        {
+            "kind": "derivation",
+            "operation": "audio_variation",
+            "reversibility": "irreversible",
+            "new_subject": True,
+            "source_genesis_ids": [src_gid],
+            "actor": {"type": "model", "id": "germ"},
+        },
+        parent_ids=[child_gid],
+    )
+    child_packed = tmp_path / "child.auditum"
+    auditum.pack(child_bundle, child_packed)
+
+    # Create pre-existing archive store without auditum_derivations table
+    with akousma.AkousmataStore(store_dir) as raw_store:
+        raw_store.put_auditum(src_packed)
+        raw_store.put_auditum(child_packed)
+
+    # Reopen via SpectralStore (triggers creation + backfill), ensure no dangling transaction
+    with SpectralStore(store_dir) as store:
+        assert not store.conn.in_transaction
+        assert len(store.auditum_descendants(src_gid)) == 1
+        receipt = store.forget_auditum(child_gid, actor="owner", reason="post-backfill forget")
+        assert receipt is not None
+        assert not store.conn.in_transaction
+        assert store.auditum_descendants(src_gid) == []
+
+    # Reopen a fresh SQLite handle and confirm BOTH backfill and forget persisted
+    with SpectralStore(store_dir) as reopened:
+        assert not reopened.conn.in_transaction
+        assert reopened.get_auditum(child_gid) is None
+        assert reopened.forgotten(child_gid) is not None
+        assert reopened.auditum_descendants(src_gid) == []
+        assert reopened.conn.execute("SELECT COUNT(*) FROM auditum_derivations").fetchone()[0] == 0
+
+
+def test_collection_policy_consistency_and_no_forgotten_logical_ids(tmp_path: Path) -> None:
+    """Finding 2: indexing must not flip withheld->present and forgotten placeholders omit logical_ids."""
+    store_dir = tmp_path / "store"
+    cov_sha = hashlib.sha256(b"col-covenant-source").hexdigest()
+    with patch.dict(os.environ, {"AKOUSMATA_PATH": str(store_dir), "AKOUSMATA_WATCHER": "0"}):
+        with open_store(store_dir) as store:
+            cov_rec = akousma.new_akousma(
+                audio={"asset_id": "cov_1"},
+                originating_app="oida",
+                summary="Governed record",
+                covenant=akousma.covenant("col-cov/1", sha256_hex=cov_sha),
+            )
+            cov_rec["provenance"]["consent_status"] = "owned"
+            store.put(cov_rec)
+
+            fgt_rec = akousma.new_akousma(audio={"asset_id": "fgt_lid"}, originating_app="oida", summary="Secret forgotten")
+            fgt_rec["provenance"]["consent_status"] = "owned"
+            store.put(fgt_rec)
+            fgt_id = fgt_rec["akousma_id"]
+            store.forget_with_receipt(fgt_id, actor="owner", reason="erase")
+
+            # Before indexing: unverified external policy_ref -> withheld; forgotten -> no logical_ids
+            before = export_auditum_collection(
+                store,
+                title="Before index",
+                akousma_ids=[cov_rec["akousma_id"], fgt_id],
+            )
+            assert [m["status"] for m in before["members"]] == ["withheld", "forgotten"]
+            assert "logical_ids" not in before["members"][1]
+            assert fgt_id not in json.dumps(before)
+
+            # Index the governed archive locally (full local snapshot)
+            exp = export_auditum(store, cov_rec["akousma_id"], projection="full", include_audio=False)
+            cov_gid = exp["genesis_id"]
+            store.put_auditum(exp["archive_bytes"])
+
+            # After indexing: MUST remain withheld unless matching policy or explicit opt-in supplied
+            after = export_auditum_collection(
+                store,
+                title="After index",
+                akousma_ids=[cov_rec["akousma_id"], fgt_id],
+                genesis_ids=[cov_gid],
+            )
+            assert [m["status"] for m in after["members"]] == ["withheld", "forgotten", "withheld"]
+            assert "logical_ids" not in after["members"][1]
+            assert fgt_id not in json.dumps(after)
+
+            # With matching policy, export flips cleanly to present
+            allow_policy = auditum.validate_policy({
+                "schema": auditum.POLICY_SCHEMA,
+                "policy_id": "col-cov/1",
+                "source_document_sha256": cov_sha,
+                "constraints": {},
+            })
+            with_pol = export_auditum_collection(
+                store,
+                title="With policy",
+                akousma_ids=[cov_rec["akousma_id"]],
+                policies=[allow_policy],
+            )
+            assert [m["status"] for m in with_pol["members"]] == ["present"]
+
+            # Explicit opt-in also allows unverified external policy_ref
+            opted_in = export_auditum_collection(
+                store,
+                title="Opted in",
+                akousma_ids=[cov_rec["akousma_id"]],
+                allow_unverified_external_policy=True,
+            )
+            assert [m["status"] for m in opted_in["members"]] == ["present"]
+
+
+def test_descendants_hide_private_and_unverified_policy_children(tmp_path: Path) -> None:
+    """Finding 3: private-linked and unverified-policy children must not leak in descendants/inspect."""
+    store_dir = tmp_path / "store"
+    src_bundle = tmp_path / "src.auditum.d"
+    _, _, src_gid = auditum.init_bundle(src_bundle, subject="Public source")
+    src_packed = tmp_path / "src.auditum"
+    auditum.pack(src_bundle, src_packed)
+
+    # Public child
+    pub_bundle = tmp_path / "pub_child.auditum.d"
+    _, _, pub_gid = auditum.init_bundle(pub_bundle, subject="Public derived child")
+    auditum.append_layer(
+        pub_bundle,
+        {
+            "kind": "derivation",
+            "operation": "audio_variation",
+            "reversibility": "irreversible",
+            "new_subject": True,
+            "source_genesis_ids": [src_gid],
+            "actor": {"type": "model", "id": "germ-public"},
+        },
+        parent_ids=[pub_gid],
+    )
+    pub_packed = tmp_path / "pub_child.auditum"
+    auditum.pack(pub_bundle, pub_packed)
+
+    # Private-linked child (must NEVER leak subject or actor!)
+    priv_bundle = tmp_path / "priv_child.auditum.d"
+    _, _, priv_gid = auditum.init_bundle(
+        priv_bundle,
+        subject="SECRET_CHILD_SUBJECT",
+        logical_ids=["urn:sfl:akousma:akm_priv_child"],
+    )
+    auditum.append_layer(
+        priv_bundle,
+        {
+            "kind": "derivation",
+            "operation": "audio_variation",
+            "reversibility": "irreversible",
+            "new_subject": True,
+            "source_genesis_ids": [src_gid],
+            "actor": {"type": "model", "id": "SECRET_CHILD_ACTOR"},
+        },
+        parent_ids=[priv_gid],
+    )
+    priv_packed = tmp_path / "priv_child.auditum"
+    auditum.pack(priv_bundle, priv_packed)
+
+    # Unverified policy_ref child
+    pol_bundle = tmp_path / "pol_child.auditum.d"
+    _, _, pol_gid = auditum.init_bundle(pol_bundle, subject="POLICY_GATED_CHILD")
+    auditum.append_layer(
+        pol_bundle,
+        {
+            "kind": "governance",
+            "subtype": "policy_ref",
+            "authority": "hidden-policy/1",
+            "policy_id": "hidden-policy/1",
+            "policy_sha256": hashlib.sha256(b"hidden-policy").hexdigest(),
+            "content_included": False,
+        },
+        parent_ids=[pol_gid],
+    )
+    auditum.append_layer(
+        pol_bundle,
+        {
+            "kind": "derivation",
+            "operation": "continuation",
+            "reversibility": "irreversible",
+            "new_subject": True,
+            "source_genesis_ids": [src_gid],
+            "actor": {"type": "model", "id": "germ-policy"},
+        },
+        parent_ids=[pol_gid],
+    )
+    pol_packed = tmp_path / "pol_child.auditum"
+    auditum.pack(pol_bundle, pol_packed)
+
+    with patch.dict(os.environ, {"AKOUSMATA_PATH": str(store_dir), "AKOUSMATA_WATCHER": "0"}):
+        with open_store(store_dir) as store:
+            priv_rec = akousma.new_akousma(
+                audio={"asset_id": "priv_child_a"},
+                originating_app="akousmata",
+                summary="Private linked child",
+                extensions={"akousmata.app": {"privacy": "private"}},
+            )
+            priv_rec["akousma_id"] = "akm_priv_child"
+            store.put(priv_rec)
+
+            store.put_auditum(src_packed)
+            store.put_auditum(pub_packed)
+            store.put_auditum(priv_packed)
+            store.put_auditum(pol_packed)
+
+            descs = store.auditum_descendants(src_gid)
+            assert [d["genesis_id"] for d in descs] == [pub_gid]
+            serialized = json.dumps(inspect_auditum(store, src_gid))
+            assert "SECRET_CHILD_SUBJECT" not in serialized
+            assert "SECRET_CHILD_ACTOR" not in serialized
+            assert "POLICY_GATED_CHILD" not in serialized
+
+        from akousmata_app.server import app
+
+        client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+        r = client.get(f"/api/auditum/{src_gid}/descendants")
+        assert r.status_code == 200
+        assert [d["genesis_id"] for d in r.json()["descendants"]] == [pub_gid]
+        assert "SECRET_CHILD_" not in r.text
+        assert "POLICY_GATED_CHILD" not in r.text
+
+
+def test_inspect_filters_tier_events_feature_refs_and_derivation_params(tmp_path: Path) -> None:
+    """Finding 4: strict allowlist + credential/unsafe/inline-audio/private filtering."""
+    from akousmata_app.auditum_io import _sanitize_tier_events
+
+    secret_key = "sk-" + "1234567890" + "abcdef123456"
+    inline_wav = "data:audio/wav;base64,UklGRgAAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQ=="
+
+    # Direct unit test of _sanitize_tier_events for malformed / withheld / extra fields
+    sanitized_ev = _sanitize_tier_events([
+        {"label": "clean rain", "basis": "measured", "value": 42.5, "value_status": "known", "extra_secret": "DROP_ME"},
+        {"label": "masked value", "basis": "measured", "value": "MUST_SUPPRESS_NOT_KNOWN", "value_status": "withheld"},
+        {"label": secret_key, "basis": "measured", "value": inline_wav, "value_status": "known"},
+    ])
+    assert sanitized_ev[0] == {"label": "clean rain", "basis": "measured", "value": 42.5, "value_status": "known"}
+    assert "value" not in sanitized_ev[1]
+    assert "label" not in sanitized_ev[2] and "value" not in sanitized_ev[2]
+
+    emb_ref, _, emb_raw = auditum.build_embedding_feature(
+        [0.4, 0.3, 0.2, 0.1],
+        _SPACE,
+        reidentification_risk="low",
+    )
+    emb_ref["representation_class"] = "embedding"
+    emb_ref["reconstructability"] = "non_invertible_summary"
+
+    bundle = tmp_path / "filt.auditum.d"
+    _, _, gid = auditum.init_bundle(bundle, subject="Filter test")
+    auditum.append_layer(
+        bundle,
+        {
+            "kind": "observation",
+            "listener": {"type": "model", "id": "oida"},
+            "time_basis": "unanchored",
+            "tiers": [
+                {
+                    "name": "safe_tier",
+                    "category": "signal_measurement",
+                    "events": [
+                        {
+                            "label": "clean rain",
+                            "basis": "measured",
+                            "value": 42.5,
+                            "value_status": "known",
+                        },
+                        {
+                            "label": secret_key,
+                            "basis": "measured",
+                            "value": inline_wav,
+                            "value_status": "known",
+                        },
+                    ],
+                }
+            ],
+            "feature_refs": [emb_ref],
+        },
+        parent_ids=[gid],
+        features=[(emb_raw, "f32", "application/octet-stream")],
+    )
+    auditum.append_layer(
+        bundle,
+        {
+            "kind": "derivation",
+            "operation": "audio_variation",
+            "reversibility": "irreversible",
+            "new_subject": True,
+            "source_genesis_ids": [gid],
+            "parameters": {
+                "steps": 24,
+                "seed": 7,
+                "api_key": secret_key,
+                "prompt": "MUST_HIDE_PROMPT",
+                "bad_audio": inline_wav,
+                "note": "MUST_HIDE_NOTE",
+            },
+        },
+        parent_ids=[gid],
+    )
+    packed = tmp_path / "filt.auditum"
+    auditum.pack(bundle, packed)
+
+    with SpectralStore(tmp_path / "store") as store:
+        store.put_auditum(packed)
+        inspected = inspect_auditum(store, gid)
+        assert inspected is not None
+        dump = json.dumps(inspected["layers"])
+        assert secret_key not in dump
+        assert "MUST_HIDE_PROMPT" not in dump
+        assert "MUST_HIDE_NOTE" not in dump
+        assert "data:audio/wav" not in dump
+
+        obs_layer = next(layer for layer in inspected["layers"] if layer["kind"] == "observation")
+        deriv_layer = next(layer for layer in inspected["layers"] if layer["kind"] == "derivation")
+        events = obs_layer["tiers"][0]["events"]
+        assert events[0]["label"] == "clean rain"
+        assert events[0]["value"] == 42.5
+        assert "label" not in events[1] and "value" not in events[1]
+        assert deriv_layer["derivation"]["parameters"] == {"steps": 24, "seed": 7}
+
+
+def test_export_and_inspect_forward_policies_report_conformant(tmp_path: Path) -> None:
+    """Finding 5: export_auditum() and inspect_auditum() forward supplied policies into summaries."""
+    store_dir = tmp_path / "store"
+    cov_sha = hashlib.sha256(b"forward-policy-source").hexdigest()
+    allow_policy = auditum.validate_policy({
+        "schema": auditum.POLICY_SCHEMA,
+        "policy_id": "forward-policy/1",
+        "source_document_sha256": cov_sha,
+        "constraints": {"listening_modes": {"allow": ["voice-speech"]}},
+    })
+    with patch.dict(os.environ, {"AKOUSMATA_PATH": str(store_dir), "AKOUSMATA_WATCHER": "0"}):
+        with open_store(store_dir) as store:
+            rec = akousma.new_akousma(
+                audio={"asset_id": "fp_1"},
+                originating_app="oida",
+                summary="Policy forward check",
+                listening={"oida.mode": {"summary": "mode", "payload": {"listening_mode": "voice-speech"}}},
+                covenant=akousma.covenant("forward-policy/1", sha256_hex=cov_sha),
+            )
+            rec["provenance"]["consent_status"] = "owned"
+            store.put(rec)
+            exported = export_auditum(
+                store,
+                rec["akousma_id"],
+                projection="absent",
+                include_audio=False,
+                policies=[allow_policy],
+            )
+            assert exported["summary"]["policy_status"] == "conformant"
+
+            store.put_auditum(exported["archive_bytes"], policies=[allow_policy])
+            inspected = inspect_auditum(store, exported["genesis_id"], policies=[allow_policy])
+            assert inspected is not None
+            assert inspected["policy_status"] == "conformant"
+            assert inspected["policy_conformance"]["policy_count"] == 1
+            assert inspected["policy_conformance"]["violations"] == []

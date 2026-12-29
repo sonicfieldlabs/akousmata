@@ -291,15 +291,13 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
         safe_member_lids = _safe_logical_ids(akousma_id, "urn:sfl:akousma:")
         if store.forgotten(akousma_id) is not None:
             placeholder_hex = hashlib.sha256(f"forgotten:{akousma_id}".encode("utf-8")).hexdigest()
-            entry: dict[str, Any] = {
+            # Never emit original logical_ids on forgotten placeholders.
+            members.append({
                 "genesis_id": f"sha256:{placeholder_hex}",
                 "status": "forgotten",
                 "absence_reason": "Memory has a forgetting receipt in the local store.",
                 "role": "constellation_member",
-            }
-            if safe_member_lids is not None:
-                entry["logical_ids"] = safe_member_lids
-            members.append(entry)
+            })
             continue
 
         record = store.get(akousma_id)
@@ -331,8 +329,24 @@ def export_auditum_collection(store, constellation: dict[str, Any]) -> dict[str,
         except (ValueError, OverflowError, auditum.AuditumError):
             indexed = None
         if indexed and indexed.get("genesis_id") and indexed.get("head_ids"):
+            from akousmata_app.auditum_io import archive_export_eligible
+
             gid = indexed["genesis_id"]
-            heads = list(indexed["head_ids"])
+            ok, status_reason, ctx = archive_export_eligible(store, gid)
+            if not ok or ctx is None:
+                placeholder_hex = hashlib.sha256(f"{status_reason or 'withheld'}:{akousma_id}".encode("utf-8")).hexdigest()
+                members.append({
+                    "genesis_id": f"sha256:{placeholder_hex}",
+                    "status": "forgotten" if status_reason == "forgotten" else "withheld",
+                    "absence_reason": (
+                        "Memory has a forgetting receipt in the local store."
+                        if status_reason == "forgotten"
+                        else "Memory is withheld under current disclosure or policy verification."
+                    ),
+                    "role": "constellation_member",
+                })
+                continue
+            heads = list(ctx["manifest"]["head_ids"])
         else:
             # Derive deterministic genesis_id & head_ids via a lightweight metadata-only snapshot
             try:

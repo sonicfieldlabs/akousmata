@@ -167,9 +167,65 @@ def _is_sensitive_ext_key(key: str) -> bool:
     return any(tok in low for tok in _SENSITIVE_EXT_KEY_TOKENS)
 
 
-def _sanitize_ext_value(value: Any, *, depth: int = 0) -> Any:
-    from akousma.auditum_bridge import has_inline_audio_payload
+_CREDENTIAL_RE = re.compile(
+    r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"
+    r"|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{30,}"
+    r")",
+    re.IGNORECASE,
+)
+_EVENT_ALLOWED_KEYS = frozenset({
+    "start_ms",
+    "end_ms",
+    "start_sample",
+    "end_sample",
+    "confidence",
+    "basis",
+    "label",
+    "value_status",
+    "unit",
+    "feature_ref_sha256",
+    "speaker_ref",
+    "source_ref",
+})
+_FEATURE_SUBDICT_ALLOWLISTS: dict[str, frozenset[str]] = {
+    "embedding_space": frozenset({
+        "model", "revision", "preprocessing_sha256", "dimensions", "pooling", "metric",
+        "weights_sha256", "distance", "normalized",
+    }),
+    "tensor": frozenset({"shape", "axes", "layout", "quantization"}),
+    "spectral": frozenset({
+        "transform", "sample_rate_hz", "window_samples", "hop_samples", "n_fft", "n_bins",
+        "bands_hz", "freq_scale", "fmin_hz", "fmax_hz", "phase_preserved", "losses",
+    }),
+    "codec_space": frozenset({
+        "codec_id", "weights_sha256", "frame_rate_hz", "n_codebooks", "active_codebooks",
+        "latent_kind", "decoder_available_publicly",
+    }),
+    "visual": frozenset({"width", "height", "format", "color_map", "axes", "time_range_ms", "freq_range_hz"}),
+    "spatial": frozenset({"format", "order", "channel_ordering", "normalization", "coordinate_frame"}),
+}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+
+def _sanitize_text(value: Any, *, max_len: int = 512) -> str | None:
+    from akousma.auditum_bridge import has_inline_audio_payload
+    from auditum.manifest import unsafe_text
+
+    if not isinstance(value, str):
+        return None
+    if has_inline_audio_payload(value) or _CREDENTIAL_RE.search(value):
+        return None
+    # Strip ASCII control chars & bidi overrides via unsafe_text check
+    if unsafe_text(value):
+        return None
+    return value[:max_len]
+
+
+def _sanitize_ext_value(value: Any, *, depth: int = 0) -> Any:
     if depth > 4:
         return None
     if value is None or isinstance(value, (bool, int)):
@@ -177,9 +233,7 @@ def _sanitize_ext_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):
-        if has_inline_audio_payload(value):
-            return None
-        return value[:512]
+        return _sanitize_text(value, max_len=512)
     if isinstance(value, list):
         out_list = []
         for item in value[:64]:
@@ -192,11 +246,253 @@ def _sanitize_ext_value(value: Any, *, depth: int = 0) -> Any:
         for k, v in list(value.items())[:64]:
             if not isinstance(k, str) or _is_sensitive_ext_key(k):
                 continue
+            if _sanitize_text(k, max_len=128) is None:
+                continue
             cleaned = _sanitize_ext_value(v, depth=depth + 1)
             if cleaned is not None:
                 out_dict[k] = cleaned
         return out_dict
     return None
+
+
+def _sanitize_tier_events(events: Any) -> list[dict[str, Any]]:
+    if not isinstance(events, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for ev in events[:512]:
+        if not isinstance(ev, dict):
+            continue
+        clean: dict[str, Any] = {}
+        for key in _EVENT_ALLOWED_KEYS:
+            if key not in ev:
+                continue
+            val = ev[key]
+            if key in ("start_ms", "end_ms", "confidence"):
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) >= 0.0:
+                    clean[key] = val
+            elif key in ("start_sample", "end_sample"):
+                if type(val) is int and val >= 0:
+                    clean[key] = val
+            elif key == "feature_ref_sha256":
+                if isinstance(val, str) and _SHA256_HEX_RE.fullmatch(val):
+                    clean[key] = val
+            else:
+                safe_s = _sanitize_text(val, max_len=512)
+                if safe_s is not None:
+                    clean[key] = safe_s
+        # Suppress event values whenever value_status != "known" (and sanitize scalar/safe values otherwise)
+        v_status = clean.get("value_status")
+        if "value" in ev and (v_status is None or v_status == "known"):
+            raw_v = ev["value"]
+            if raw_v is None or isinstance(raw_v, (bool, int)):
+                clean["value"] = raw_v
+            elif isinstance(raw_v, float) and math.isfinite(raw_v):
+                clean["value"] = raw_v
+            elif isinstance(raw_v, str):
+                safe_v = _sanitize_text(raw_v, max_len=256)
+                if safe_v is not None:
+                    clean["value"] = safe_v
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _sanitize_feature_ref(fref: dict[str, Any]) -> dict[str, Any]:
+    f_out: dict[str, Any] = {}
+    for fk in _SAFE_FEATURE_REF_KEYS:
+        if fk not in fref:
+            continue
+        val = fref[fk]
+        if fk in _FEATURE_SUBDICT_ALLOWLISTS and isinstance(val, dict):
+            allowed = _FEATURE_SUBDICT_ALLOWLISTS[fk]
+            sub: dict[str, Any] = {}
+            for sk, sv in val.items():
+                if sk not in allowed or _is_sensitive_ext_key(sk):
+                    continue
+                cleaned = _sanitize_ext_value(sv, depth=2)
+                if cleaned is not None:
+                    sub[sk] = cleaned
+            if sub:
+                f_out[fk] = sub
+        elif fk == "window_ms" and isinstance(val, list) and len(val) == 2:
+            if all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) >= 0.0 for x in val):
+                f_out[fk] = [val[0], val[1]]
+        elif fk in ("sha256", "source_media_sha256"):
+            if isinstance(val, str) and _SHA256_HEX_RE.fullmatch(val):
+                f_out[fk] = val
+        else:
+            safe_s = _sanitize_text(val, max_len=256)
+            if safe_s is not None:
+                f_out[fk] = safe_s
+    f_out["effective_reconstructability"] = auditum.effective_reconstructability(fref)
+    return f_out
+
+
+def _sanitize_derivation(layer: dict[str, Any]) -> dict[str, Any]:
+    deriv: dict[str, Any] = {}
+    for dk in _SAFE_DERIVATION_KEYS:
+        if dk not in layer or _is_sensitive_ext_key(dk):
+            continue
+        val = layer[dk]
+        if dk == "new_subject":
+            if isinstance(val, bool):
+                deriv[dk] = val
+        elif dk in ("source_genesis_ids", "conditioning_layer_ids", "policy_layer_ids"):
+            if isinstance(val, list):
+                deriv[dk] = [x for x in val if isinstance(x, str) and _GENESIS_ID_RE.fullmatch(x)]
+        elif dk in ("input_media_refs", "output_media_refs"):
+            if isinstance(val, list):
+                deriv[dk] = [s for x in val if (s := _sanitize_text(x, max_len=64)) is not None]
+        elif dk == "redacted_ranges_ms" and isinstance(val, list):
+            rr: list[dict[str, Any]] = []
+            for item in val[:128]:
+                if not isinstance(item, dict):
+                    continue
+                r_out: dict[str, Any] = {}
+                for rk in ("start_ms", "end_ms"):
+                    rv = item.get(rk)
+                    if not isinstance(rv, bool) and isinstance(rv, (int, float)) and math.isfinite(float(rv)) and float(rv) >= 0.0:
+                        r_out[rk] = rv
+                for rk in ("absence_kind", "attributed_to"):
+                    safe_rv = _sanitize_text(item.get(rk), max_len=256)
+                    if safe_rv is not None:
+                        r_out[rk] = safe_rv
+                if r_out:
+                    rr.append(r_out)
+            if rr:
+                deriv[dk] = rr
+        elif dk == "prompt_sha256":
+            if isinstance(val, str) and _SHA256_HEX_RE.fullmatch(val):
+                deriv[dk] = val
+        else:
+            safe_s = _sanitize_text(val, max_len=256)
+            if safe_s is not None:
+                deriv[dk] = safe_s
+    if isinstance(layer.get("parameters"), dict):
+        clean_params = _sanitize_ext_value(layer["parameters"], depth=1)
+        if clean_params:
+            deriv["parameters"] = clean_params
+    return deriv
+
+
+def _sanitize_rule_outcomes(outcomes: Any) -> list[dict[str, Any]]:
+    if not isinstance(outcomes, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in outcomes[:128]:
+        if not isinstance(item, dict):
+            continue
+        r_out: dict[str, Any] = {}
+        for rk in ("rule_id", "outcome", "control_id", "gate"):
+            safe_v = _sanitize_text(item.get(rk), max_len=256)
+            if safe_v is not None:
+                r_out[rk] = safe_v
+        if isinstance(item.get("target_media_ids"), list):
+            mids = [s for m in item["target_media_ids"][:64] if (s := _sanitize_text(m, max_len=64)) is not None]
+            if mids:
+                r_out["target_media_ids"] = mids
+        if r_out:
+            out.append(r_out)
+    return out
+
+
+def _archive_policy_withheld(
+    manifest: dict[str, Any],
+    layers: dict[str, dict[str, Any]],
+    disclosures: dict[str, dict[str, Any]],
+    *,
+    policies: list[Any] | None = None,
+    allow_unverified_external_policy: bool = False,
+) -> tuple[bool, str | None]:
+    has_mode_b = any(
+        isinstance(d, dict) and d.get("category") == "policy_constraints"
+        for d in disclosures.values()
+    )
+    has_policy_ref = any(
+        isinstance(l, dict) and l.get("kind") == "governance" and l.get("subtype") == "policy_ref"
+        for l in layers.values()
+    )
+    if not (policies or has_mode_b or has_policy_ref):
+        return False, None
+    pol_report = auditum.evaluate_policy_conformance(
+        manifest,
+        layers,
+        disclosures,
+        (),
+        policies=list(policies or ()),
+    )
+    if pol_report.get("violations"):
+        return True, "policy_violation"
+    if pol_report.get("unverified_external_policies") and not allow_unverified_external_policy:
+        return True, "unverified_external_policy"
+    return False, None
+
+
+def archive_export_eligible(
+    store,
+    genesis_id: str,
+    *,
+    policies: list[Any] | None = None,
+    allow_unverified_external_policy: bool = False,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Single source of truth for archive eligibility across collections and descendants."""
+    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
+    from akousmata_app.constellations import _collection_member_eligible
+
+    if not _GENESIS_ID_RE.match(genesis_id):
+        return False, "invalid", None
+    if store.forgotten(genesis_id) is not None:
+        return False, "forgotten", None
+    try:
+        summary, _path, container, layers, disclosures = store.verified_auditum(genesis_id, policies=policies)
+    except KeyError:
+        return False, "unavailable", None
+    except (ValueError, OSError):
+        return False, "withheld", None
+
+    genesis_layer = layers.get(genesis_id, {})
+    profile = (genesis_layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
+    if isinstance(profile, dict):
+        if _record_restricts_audio_playback(profile):
+            return False, "withheld", None
+        for pkey in ("privacy", "visibility", "disclosure", "audience", "scope"):
+            pval = profile.get(pkey)
+            if isinstance(pval, str) and pval.strip().lower() in {"private", "owner_local", "restricted", "incognito"}:
+                return False, "withheld", None
+        raw_cov = profile.get("covenant")
+        if isinstance(raw_cov, dict) and (set(raw_cov) & {"prose", "body", "full_text", "rules_text", "raw_text"}):
+            return False, "withheld", None
+
+    linked_aids = {
+        lid.removeprefix("urn:sfl:akousma:")
+        for lid in (summary.get("logical_ids") or [])
+        if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:")
+    }
+    if isinstance(summary.get("akousma_id"), str) and summary["akousma_id"]:
+        linked_aids.add(summary["akousma_id"])
+    for aid in sorted(linked_aids):
+        if store.forgotten(aid) is not None:
+            return False, "forgotten", None
+        local = store.get(aid)
+        if local is not None and not _collection_member_eligible(store, local):
+            return False, "withheld", None
+
+    pol_withheld, _reason = _archive_policy_withheld(
+        container.manifest,
+        layers,
+        disclosures,
+        policies=policies,
+        allow_unverified_external_policy=allow_unverified_external_policy,
+    )
+    if pol_withheld:
+        return False, "withheld", None
+
+    return True, None, {
+        "summary": summary,
+        "manifest": container.manifest,
+        "layers": layers,
+        "disclosures": disclosures,
+    }
 
 
 def _sanitize_layer_ext(ext: Any) -> dict[str, Any] | None:
@@ -463,7 +759,7 @@ def export_auditum(
         raise ValueError(f"Auditum export refused: {exc}") from exc
 
     if isinstance(result, bytes):
-        summary = auditum_summary_for_index(result)
+        summary = auditum_summary_for_index(result, policies=policies)
         with tempfile.TemporaryDirectory(prefix="akousmata-auditum-exp-") as tmp_str:
             tmp_file = Path(tmp_str) / "exported.auditum"
             tmp_file.write_bytes(result)
@@ -494,7 +790,7 @@ def export_auditum(
         }
 
     result_path = Path(result)
-    summary = auditum_summary_for_index(result_path)
+    summary = auditum_summary_for_index(result_path, policies=policies)
     manifest = load_container(result_path).manifest
     return {
         "contract": AUDITUM_IO_CONTRACT,
@@ -663,13 +959,15 @@ def inspect_auditum(
     *,
     audience: str | None = None,
     root_path: str = "",
+    policies: list[Any] | None = None,
+    allow_unverified_external_policy: bool = False,
 ) -> dict[str, Any] | None:
     """Inspect a stored ``.auditum`` archive: manifest, profiles, layers, disclosures, media."""
     if not _GENESIS_ID_RE.match(genesis_id):
         raise ValueError(f"Invalid genesis_id: {genesis_id!r}")
     prefix = _normalize_root_path(root_path)
     try:
-        summary, archive_path, container, layers, disclosures = store.verified_auditum(genesis_id)
+        summary, archive_path, container, layers, disclosures = store.verified_auditum(genesis_id, policies=policies)
     except KeyError:
         return None
     manifest = container.manifest
@@ -677,6 +975,7 @@ def inspect_auditum(
         container,
         registry=store._auditum_tombstone_registry(),
         approved_pruning=store._approved_cuts(),
+        policies=policies,
     )
     policy_conformance = _sanitize_policy_conformance(verify_report)
 
@@ -690,13 +989,8 @@ def inspect_auditum(
         }
         for opt_key in (
             "subtype",
-            "subject",
-            "title",
-            "summary",
             "annotation_type",
             "status",
-            "authority",
-            "listening_mode",
             "orientation_sha256",
             "policy_id",
             "policy_sha256",
@@ -705,46 +999,70 @@ def inspect_auditum(
         ):
             if opt_key in layer:
                 view[opt_key] = layer[opt_key]
+        for text_key, text_limit in (
+            ("subject", 512),
+            ("title", 512),
+            ("summary", 1024),
+            ("authority", 256),
+            ("listening_mode", 128),
+        ):
+            if text_key in layer:
+                safe_t = _sanitize_text(layer[text_key], max_len=text_limit)
+                if safe_t is not None:
+                    view[text_key] = safe_t
         if isinstance(layer.get("policy_layer_ids"), list):
-            view["policy_layer_ids"] = list(layer["policy_layer_ids"])
+            view["policy_layer_ids"] = [x for x in layer["policy_layer_ids"] if isinstance(x, str) and _GENESIS_ID_RE.fullmatch(x)]
         if isinstance(layer.get("rules_applied"), list):
-            view["rules_applied"] = list(layer["rules_applied"])
+            view["rules_applied"] = [s for x in layer["rules_applied"][:64] if (s := _sanitize_text(x, max_len=128)) is not None]
         if isinstance(layer.get("rule_outcomes"), list):
-            view["rule_outcomes"] = deepcopy(layer["rule_outcomes"])
+            view["rule_outcomes"] = _sanitize_rule_outcomes(layer["rule_outcomes"])
         if isinstance(layer.get("mode_frame"), dict):
-            view["mode_frame"] = deepcopy(layer["mode_frame"])
+            clean_mf = _sanitize_ext_value(layer["mode_frame"], depth=2)
+            if clean_mf:
+                view["mode_frame"] = clean_mf
         if isinstance(layer.get("listener"), dict):
-            view["listener"] = deepcopy(layer["listener"])
+            clean_listener = _sanitize_ext_value(layer["listener"], depth=2)
+            if clean_listener:
+                view["listener"] = clean_listener
         if isinstance(layer.get("actor"), dict):
-            view["actor"] = deepcopy(layer["actor"])
+            clean_actor = _sanitize_ext_value(layer["actor"], depth=2)
+            if clean_actor:
+                view["actor"] = clean_actor
         if isinstance(layer.get("tiers"), list):
             tier_views: list[dict[str, Any]] = []
-            for tier in layer["tiers"]:
+            for tier in layer["tiers"][:64]:
                 if not isinstance(tier, dict):
                     continue
-                t_out: dict[str, Any] = {"name": tier.get("name")}
-                for tk in ("category", "submode", "auditory_scale", "feature_ref_sha256", "description"):
-                    if tk in tier:
-                        t_out[tk] = deepcopy(tier[tk])
+                t_out: dict[str, Any] = {}
+                t_name = _sanitize_text(tier.get("name"), max_len=128)
+                if t_name is not None:
+                    t_out["name"] = t_name
+                for tk in ("category", "submode"):
+                    safe_tv = _sanitize_text(tier.get(tk), max_len=128)
+                    if safe_tv is not None:
+                        t_out[tk] = safe_tv
+                if "auditory_scale" in tier:
+                    safe_as = _sanitize_ext_value(tier["auditory_scale"], depth=2)
+                    if safe_as is not None:
+                        t_out["auditory_scale"] = safe_as
+                if isinstance(tier.get("feature_ref_sha256"), str) and _SHA256_HEX_RE.fullmatch(tier["feature_ref_sha256"]):
+                    t_out["feature_ref_sha256"] = tier["feature_ref_sha256"]
+                if "description" in tier:
+                    safe_desc = _sanitize_text(tier["description"], max_len=512)
+                    if safe_desc is not None:
+                        t_out["description"] = safe_desc
                 if isinstance(tier.get("events"), list):
-                    t_out["events"] = deepcopy(tier["events"])
+                    t_out["events"] = _sanitize_tier_events(tier["events"])
                 tier_views.append(t_out)
             view["tiers"] = tier_views
         if isinstance(layer.get("feature_refs"), list):
-            fref_views: list[dict[str, Any]] = []
-            for fref in layer["feature_refs"]:
-                if not isinstance(fref, dict):
-                    continue
-                f_out = {fk: deepcopy(fref[fk]) for fk in _SAFE_FEATURE_REF_KEYS if fk in fref}
-                f_out["effective_reconstructability"] = auditum.effective_reconstructability(fref)
-                fref_views.append(f_out)
-            view["feature_refs"] = fref_views
+            view["feature_refs"] = [
+                _sanitize_feature_ref(fref)
+                for fref in layer["feature_refs"][:128]
+                if isinstance(fref, dict)
+            ]
         if layer.get("kind") == "derivation":
-            deriv = {
-                dk: deepcopy(layer[dk])
-                for dk in _SAFE_DERIVATION_KEYS
-                if dk in layer and not _is_sensitive_ext_key(dk)
-            }
+            deriv = _sanitize_derivation(layer)
             if deriv:
                 view["derivation"] = deriv
         safe_ext = _sanitize_layer_ext(layer.get("ext"))
@@ -795,7 +1113,15 @@ def inspect_auditum(
     if MARKDOWN_NAME in container.payloads:
         markdown = container.payloads[MARKDOWN_NAME].decode("utf-8", errors="replace")
 
-    descendants = store.auditum_descendants(genesis_id) if hasattr(store, "auditum_descendants") else []
+    descendants = (
+        store.auditum_descendants(
+            genesis_id,
+            policies=policies,
+            allow_unverified_external_policy=allow_unverified_external_policy,
+        )
+        if hasattr(store, "auditum_descendants")
+        else []
+    )
     _ = archive_path
 
     return {
@@ -832,15 +1158,16 @@ def export_auditum_collection(
     collection_kind: str = "constellation",
     akousma_ids: list[str] | None = None,
     genesis_ids: list[str] | None = None,
+    policies: list[Any] | None = None,
+    allow_unverified_external_policy: bool = False,
 ) -> dict[str, Any]:
     """Export selected akousmata and/or indexed ``.auditum`` archives as ``auditum.collection/1``.
 
-    Fails closed on unauthorized, private, or forgotten members (never leaking private
-    fields, titles, or local URIs; emitting absence placeholders under
-    ``missing_member_policy: "surface_absence"``).
+    Fails closed on unauthorized, private, forgotten, or unverified-policy members
+    (never leaking private fields, titles, local URIs, or forgotten logical IDs;
+    emitting absence placeholders under ``missing_member_policy: "surface_absence"``).
     """
     from akousma.auditum_bridge import (
-        AUDITUM_AKOUSMA_PROFILE_ID,
         _normalize_rfc3339,
         akousma_to_auditum,
         has_inline_audio_payload,
@@ -877,15 +1204,13 @@ def export_auditum_collection(
         safe_lids = _safe_urns(raw_aid, "urn:sfl:akousma:")
         if store.forgotten(raw_aid) is not None:
             ph = hashlib.sha256(f"forgotten:{raw_aid}".encode("utf-8")).hexdigest()
-            entry: dict[str, Any] = {
+            # Never emit original logical_ids on forgotten placeholders.
+            members.append({
                 "genesis_id": f"sha256:{ph}",
                 "status": "forgotten",
                 "absence_reason": "Memory has a forgetting receipt in the local store.",
                 "role": "collection_member",
-            }
-            if safe_lids is not None:
-                entry["logical_ids"] = safe_lids
-            members.append(entry)
+            })
             continue
 
         record = store.get(raw_aid)
@@ -918,11 +1243,31 @@ def export_auditum_collection(
             indexed = None
         if indexed and indexed.get("genesis_id") and indexed.get("head_ids"):
             gid = indexed["genesis_id"]
-            heads = list(indexed["head_ids"])
+            ok, status_reason, ctx = archive_export_eligible(
+                store,
+                gid,
+                policies=policies,
+                allow_unverified_external_policy=allow_unverified_external_policy,
+            )
+            if not ok or ctx is None:
+                ph = hashlib.sha256(f"{status_reason or 'withheld'}:{raw_aid}".encode("utf-8")).hexdigest()
+                members.append({
+                    "genesis_id": f"sha256:{ph}",
+                    "status": "forgotten" if status_reason == "forgotten" else "withheld",
+                    "absence_reason": (
+                        "Memory has a forgetting receipt in the local store."
+                        if status_reason == "forgotten"
+                        else "Memory is withheld under current disclosure or policy verification."
+                    ),
+                    "role": "collection_member",
+                })
+                continue
+            heads = list(ctx["manifest"]["head_ids"])
         else:
             try:
                 with tempfile.TemporaryDirectory(prefix="akousmata-col-") as td:
                     snap = Path(td) / "member.auditum"
+                    export_ctx = {"allow_unverified_external_policy": True} if allow_unverified_external_policy else None
                     akousma_to_auditum(
                         record,
                         store=store,
@@ -930,8 +1275,10 @@ def export_auditum_collection(
                         target_projection="absent",
                         include_audio=False,
                         include_markdown=False,
+                        policies=policies,
+                        export_context=export_ctx,
                     )
-                    rep = auditum.verify(snap)
+                    rep = auditum.verify(snap, policies=policies)
                 rep.raise_if_invalid()
             except (ValueError, auditum.AuditumError):
                 ph = hashlib.sha256(f"withheld:{raw_aid}".encode("utf-8")).hexdigest()
@@ -964,83 +1311,29 @@ def export_auditum_collection(
         if raw_gid in seen_genesis:
             continue
         seen_genesis.add(raw_gid)
-        if store.forgotten(raw_gid) is not None:
+        ok, status_reason, ctx = archive_export_eligible(
+            store,
+            raw_gid,
+            policies=policies,
+            allow_unverified_external_policy=allow_unverified_external_policy,
+        )
+        if not ok or ctx is None:
+            status_val = status_reason if status_reason in ("forgotten", "unavailable") else "withheld"
             members.append({
                 "genesis_id": raw_gid,
-                "status": "forgotten",
-                "absence_reason": "Archive has a forgetting receipt in the local store.",
-                "role": "collection_member",
-            })
-            continue
-        try:
-            summary, _, container, layers, _ = store.verified_auditum(raw_gid)
-        except KeyError:
-            members.append({
-                "genesis_id": raw_gid,
-                "status": "unavailable",
-                "absence_reason": "Archive is not present in the local store.",
-                "role": "collection_member",
-            })
-            continue
-        except (ValueError, OSError):
-            members.append({
-                "genesis_id": raw_gid,
-                "status": "withheld",
-                "absence_reason": "Archive could not be verified under current policy.",
+                "status": status_val,
+                "absence_reason": (
+                    "Archive has a forgetting receipt in the local store."
+                    if status_val == "forgotten"
+                    else "Archive is not present in the local store."
+                    if status_val == "unavailable"
+                    else "Archive is withheld under current disclosure or policy verification."
+                ),
                 "role": "collection_member",
             })
             continue
 
-        # Fail-closed check for linked canonical records and SFL profile privacy/consent
-        genesis_layer = layers.get(raw_gid, {})
-        profile = (genesis_layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
-        withheld = False
-        if isinstance(profile, dict):
-            if _record_restricts_audio_playback(profile):
-                withheld = True
-            for pkey in ("privacy", "visibility", "disclosure", "audience", "scope"):
-                pval = profile.get(pkey)
-                if isinstance(pval, str) and pval.strip().lower() in {"private", "owner_local", "restricted", "incognito"}:
-                    withheld = True
-        linked_aids = {
-            lid.removeprefix("urn:sfl:akousma:")
-            for lid in (summary.get("logical_ids") or [])
-            if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:")
-        }
-        if isinstance(summary.get("akousma_id"), str) and summary["akousma_id"]:
-            linked_aids.add(summary["akousma_id"])
-        for aid in sorted(linked_aids):
-            if store.forgotten(aid) is not None:
-                members.append({
-                    "genesis_id": raw_gid,
-                    "status": "forgotten",
-                    "absence_reason": "Linked memory has a forgetting receipt in the local store.",
-                    "role": "collection_member",
-                })
-                withheld = True
-                break
-            local = store.get(aid)
-            if local is not None and not _collection_member_eligible(store, local):
-                members.append({
-                    "genesis_id": raw_gid,
-                    "status": "withheld",
-                    "absence_reason": "Archive is withheld under current disclosure or covenant policy.",
-                    "role": "collection_member",
-                })
-                withheld = True
-                break
-        if withheld:
-            if members and members[-1]["genesis_id"] == raw_gid:
-                continue
-            members.append({
-                "genesis_id": raw_gid,
-                "status": "withheld",
-                "absence_reason": "Archive is withheld under current disclosure or covenant policy.",
-                "role": "collection_member",
-            })
-            continue
-
-        manifest = container.manifest
+        manifest = ctx["manifest"]
         heads = list(manifest.get("head_ids") or [])
         m_entry = {
             "genesis_id": raw_gid,
@@ -1081,6 +1374,7 @@ __all__ = [
     "MAX_AUDITUM_IMPORT_BYTES",
     "VALID_COLLECTION_KINDS",
     "VALID_PROJECTIONS",
+    "archive_export_eligible",
     "export_auditum",
     "export_auditum_collection",
     "import_auditum",

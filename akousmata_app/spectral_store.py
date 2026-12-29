@@ -46,26 +46,35 @@ class SpectralStore(AkousmataStore):
         self._init_derivation_index()
 
     def _init_derivation_index(self) -> None:
-        existed = self.conn.execute(
+        has_table = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auditum_derivations'"
         ).fetchone() is not None
-        self.conn.execute(
-            """CREATE TABLE IF NOT EXISTS auditum_derivations (
-                child_genesis_id TEXT NOT NULL,
-                source_genesis_id TEXT NOT NULL,
-                layer_id TEXT NOT NULL,
-                operation TEXT,
-                actor_id TEXT,
-                created_at TEXT,
-                PRIMARY KEY (child_genesis_id, source_genesis_id, layer_id)
-            )"""
-        )
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS auditum_derivations_source_idx "
-            "ON auditum_derivations(source_genesis_id, child_genesis_id)"
-        )
-        if not existed:
-            self._backfill_auditum_derivations()
+        has_index = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='auditum_derivations_source_idx'"
+        ).fetchone() is not None
+        if has_table and has_index:
+            return
+        with self.write_transaction():
+            existed = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auditum_derivations'"
+            ).fetchone() is not None
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS auditum_derivations (
+                    child_genesis_id TEXT NOT NULL,
+                    source_genesis_id TEXT NOT NULL,
+                    layer_id TEXT NOT NULL,
+                    operation TEXT,
+                    actor_id TEXT,
+                    created_at TEXT,
+                    PRIMARY KEY (child_genesis_id, source_genesis_id, layer_id)
+                )"""
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS auditum_derivations_source_idx "
+                "ON auditum_derivations(source_genesis_id, child_genesis_id)"
+            )
+            if not existed:
+                self._backfill_auditum_derivations()
 
     def _backfill_auditum_derivations(self) -> None:
         rows = self.conn.execute("SELECT genesis_id FROM auditum_records").fetchall()
@@ -129,7 +138,15 @@ class SpectralStore(AkousmataStore):
             self._replace_derivations(summary["genesis_id"], layers)
             return summary
 
-    def auditum_descendants(self, genesis_id: str) -> list[dict[str, Any]]:
+    def auditum_descendants(
+        self,
+        genesis_id: str,
+        *,
+        policies: list[Any] | None = None,
+        allow_unverified_external_policy: bool = False,
+    ) -> list[dict[str, Any]]:
+        from akousmata_app.auditum_io import archive_export_eligible
+
         if not isinstance(genesis_id, str) or not _SHA256_REF_RE.fullmatch(genesis_id):
             raise ValueError(f"Invalid genesis_id: {genesis_id!r}")
         visible = self._visible_archive.replace("auditum_records.", "r.")
@@ -143,10 +160,22 @@ class SpectralStore(AkousmataStore):
             (genesis_id,),
         ).fetchall()
         out: list[dict[str, Any]] = []
+        eligibility_cache: dict[str, bool] = {}
         for row in rows:
+            child_gid = row["child_genesis_id"]
+            if child_gid not in eligibility_cache:
+                allowed, _status, _ctx = archive_export_eligible(
+                    self,
+                    child_gid,
+                    policies=policies,
+                    allow_unverified_external_policy=allow_unverified_external_policy,
+                )
+                eligibility_cache[child_gid] = allowed
+            if not eligibility_cache[child_gid]:
+                continue
             profiles = json.loads(row["profiles_json"]) if row["profiles_json"] else []
             out.append({
-                "genesis_id": row["child_genesis_id"],
+                "genesis_id": child_gid,
                 "layer_id": row["layer_id"],
                 "operation": row["operation"],
                 "actor_id": row["actor_id"],
