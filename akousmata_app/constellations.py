@@ -155,32 +155,39 @@ _ALLOWED_PERMISSION_VALUES = frozenset({
 })
 
 
-def _is_private_scope(obj: Any) -> bool:
-    if not isinstance(obj, dict):
-        return False
-    for key in ("privacy", "visibility", "disclosure", "audience", "scope"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip().lower() in {"private", "owner_local", "restricted", "incognito"}:
-            return True
-    return obj.get("private") is True or obj.get("restricted") is True
+def _restricted_field(key: str, item: Any) -> bool:
+    if key in {"privacy", "visibility", "disclosure", "audience", "scope"}:
+        return isinstance(item, str) and item.strip().lower() in {"private", "owner_local", "restricted", "incognito"}
+    if key in {"private", "restricted", "private_overlay", "overlay_private"}:
+        return item is True
+    if key == "target_field":
+        return item in ("overlay.private_body", "overlay.private_entries")
+    if key == "covenant" and isinstance(item, dict):
+        from akousma.retained_policy import blocks_untyped_prose
+
+        return bool(
+            set(item) & {"prose", "body", "full_text", "rules_text", "raw_text"}
+            or blocks_untyped_prose(item)
+            or "no-untyped-prose" in (item.get("rules_applied") or ())
+        )
+    if key == "privacy_mode":
+        return not isinstance(item, str) or item.strip().lower() not in _ALLOWED_PRIVACY_MODES
+    if key == "raw_audio_policy":
+        return not isinstance(item, str) or item.strip().lower() not in _ALLOWED_RAW_AUDIO_POLICIES
+    if key == "consent_status":
+        return not isinstance(item, str) or item.strip().lower() not in _ALLOWED_CONSENT_STATUS_VALUES
+    if key in {"consent", "permission"}:
+        return not isinstance(item, str) or item.strip().lower() not in _ALLOWED_PERMISSION_VALUES
+    return False
 
 
 def _has_restricted_privacy_policy(value: Any) -> bool:
     if isinstance(value, dict):
+        # An annotation can encode a field as a key/value pair before folding.
+        if isinstance(value.get("key"), str) and "value" in value and _restricted_field(value["key"], value["value"]):
+            return True
         for key, item in value.items():
-            if key == "privacy_mode":
-                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_PRIVACY_MODES:
-                    return True
-            elif key == "raw_audio_policy":
-                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_RAW_AUDIO_POLICIES:
-                    return True
-            elif key == "consent_status":
-                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_CONSENT_STATUS_VALUES:
-                    return True
-            elif key in {"consent", "permission"}:
-                if not isinstance(item, str) or item.strip().lower() not in _ALLOWED_PERMISSION_VALUES:
-                    return True
-            if _has_restricted_privacy_policy(item):
+            if _restricted_field(key, item) or _has_restricted_privacy_policy(item):
                 return True
     elif isinstance(value, list):
         return any(_has_restricted_privacy_policy(v) for v in value)
@@ -193,14 +200,7 @@ def _collection_record_snapshot_eligible(record: dict[str, Any]) -> bool:
 
     if not exportable(record)[0]:
         return False
-    app_ext = (record.get("extensions") or {}).get("akousmata.app")
-    human = (app_ext.get("human_record") if isinstance(app_ext, dict) else None)
-    if any(_is_private_scope(obj) for obj in (record, app_ext, human)):
-        return False
     if _has_restricted_privacy_policy(record):
-        return False
-    raw_cov = record.get("covenant")
-    if isinstance(raw_cov, dict) and (set(raw_cov) & {"prose", "body", "full_text", "rules_text", "raw_text"}):
         return False
     if blocks_untyped_prose(retained_covenant(record)):
         return False

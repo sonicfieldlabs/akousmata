@@ -25,7 +25,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 
 import auditum
 from auditum.container import MARKDOWN_NAME, load_container
@@ -169,13 +169,24 @@ def _is_sensitive_ext_key(key: str) -> bool:
 
 _CREDENTIAL_RE = re.compile(
     r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"
-    r"|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"
-    r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
+    r"|\bBearer\s+\S+|\bBasic\s+[A-Za-z0-9+/=_-]{8,}"
+    r"|(?:^|[^a-z0-9])(?:auth(?:orization)?|password|passwd|token|secret|api[-_ ]?key)"
+    r"""["']?\s*[:=]\s*\S"""
+    r"|:[^\s/@:]+@"
+    r"|\b(?:sk|pk|rk|api)[_-][A-Za-z0-9_-]{4,}"
+    r"|\b(?:gh[pousr]|github_pat|xox[baprs])[_-][A-Za-z0-9_-]+"
     r"|\bAKIA[0-9A-Z]{16}\b"
     r"|\bAIza[0-9A-Za-z_-]{30,}"
     r")",
     re.IGNORECASE,
+)
+_UNSAFE_TEXT_RE = re.compile(
+    r"://|\b(?:file|data|blob|cas|mailto):\S|[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]",
+    re.IGNORECASE,
+)
+_ENCODED_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_-]{22,}={0,2}")
+_NUMERIC_DERIVATION_PARAMS = (
+    "steps", "seed", "guidance_scale", "strength", "temperature", "duration_seconds", "sample_rate_hz",
 )
 _EVENT_ALLOWED_KEYS = frozenset({
     "start_ms",
@@ -217,12 +228,31 @@ def _sanitize_text(value: Any, *, max_len: int = 512) -> str | None:
 
     if not isinstance(value, str):
         return None
-    if has_inline_audio_payload(value) or _CREDENTIAL_RE.search(value):
-        return None
-    # Strip ASCII control chars & bidi overrides via unsafe_text check
-    if unsafe_text(value):
-        return None
+    # Check before truncation, including encoded paths and sound embedded in prose.
+    candidates = (value, unquote(value)) if "%" in value else (value,)
+    for text in candidates:
+        if _CREDENTIAL_RE.search(text) or _UNSAFE_TEXT_RE.search(text) or unsafe_text(text):
+            return None
+        if has_inline_audio_payload(text) or any(
+            has_inline_audio_payload(m.group()) for m in _ENCODED_TOKEN_RE.finditer(text)
+        ):
+            return None
     return value[:max_len]
+
+
+def _inspection_metadata(value: Any) -> Any:
+    """Screen schema-defined metadata without truncating identifiers or lists."""
+    if isinstance(value, dict):
+        return {
+            key: _inspection_metadata(item)
+            for key, item in value.items()
+            if key != "archive_path" and _sanitize_text(key) is not None
+        }
+    if isinstance(value, list):
+        return [_inspection_metadata(item) for item in value]
+    if isinstance(value, str) and _sanitize_text(value) is None:
+        return "[redacted]"
+    return value
 
 
 def _sanitize_ext_value(value: Any, *, depth: int = 0) -> Any:
@@ -281,7 +311,7 @@ def _sanitize_tier_events(events: Any) -> list[dict[str, Any]]:
                 if safe_s is not None:
                     clean[key] = safe_s
         # Suppress event values whenever value_status != "known" (and sanitize scalar/safe values otherwise)
-        v_status = clean.get("value_status")
+        v_status = ev.get("value_status")
         if "value" in ev and (v_status is None or v_status == "known"):
             raw_v = ev["value"]
             if raw_v is None or isinstance(raw_v, (bool, int)):
@@ -368,8 +398,12 @@ def _sanitize_derivation(layer: dict[str, Any]) -> dict[str, Any]:
             safe_s = _sanitize_text(val, max_len=256)
             if safe_s is not None:
                 deriv[dk] = safe_s
-    if isinstance(layer.get("parameters"), dict):
-        clean_params = _sanitize_ext_value(layer["parameters"], depth=1)
+    parameters = layer.get("parameters")
+    if isinstance(parameters, dict):
+        clean_params = {
+            key: number for key, number in parameters.items()
+            if key in _NUMERIC_DERIVATION_PARAMS and type(number) in (int, float) and math.isfinite(number)
+        }
         if clean_params:
             deriv["parameters"] = clean_params
     return deriv
@@ -428,6 +462,60 @@ def _archive_policy_withheld(
     return False, None
 
 
+def _archive_visibility_status(store, summary, container, layers, disclosures) -> str | None:
+    """Check the archived and local views without letting an overlay relax either."""
+    from akousma import fold_overlays
+    from akousma.auditum_bridge import (
+        AUDITUM_AKOUSMA_PROFILE_ID,
+        _decode_akousma,
+        _extract_overlays_from_layers,
+        _overlay_has_private_scope,
+    )
+    from akousmata_app.constellations import _collection_member_eligible, _has_restricted_privacy_policy
+
+    try:
+        # The profile can carry additional fields that decoding does not project.
+        # Overlay annotations can also appear outside the encounter layer.
+        for layer in layers.values():
+            ext = layer.get("ext") or {}
+            if _has_restricted_privacy_policy(ext) or _record_restricts_audio_playback(ext) or _overlay_has_private_scope(ext):
+                return "withheld"
+
+        overlays = _extract_overlays_from_layers(layers, disclosures)
+        if _overlay_has_private_scope(overlays) or _has_restricted_privacy_policy(overlays):
+            return "withheld"
+        genesis = layers[summary["genesis_id"]]
+        if AUDITUM_AKOUSMA_PROFILE_ID in (genesis.get("ext") or {}):
+            base = _decode_akousma(container)
+            if _has_restricted_privacy_policy(base):
+                return "withheld"
+            if overlays and _has_restricted_privacy_policy(fold_overlays(base, overlays)):
+                return "withheld"
+
+        linked = {
+            lid.removeprefix("urn:sfl:akousma:")
+            for lid in (summary.get("logical_ids") or [])
+            if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:")
+        }
+        if summary.get("akousma_id"):
+            linked.add(summary["akousma_id"])
+        for aid in sorted(linked):
+            if store.forgotten(aid) is not None:
+                return "forgotten"
+            local = store.get(aid)
+            if local is None:
+                continue
+            if not _collection_member_eligible(store, local):
+                return "withheld"
+            local_overlays = store.list_overlays(aid)
+            if _overlay_has_private_scope(local_overlays) or _has_restricted_privacy_policy(local_overlays):
+                return "withheld"
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, auditum.AuditumError):
+        # An unreadable profile or disclosure cannot establish visibility.
+        return "withheld"
+    return None
+
+
 def archive_export_eligible(
     store,
     genesis_id: str,
@@ -436,9 +524,6 @@ def archive_export_eligible(
     allow_unverified_external_policy: bool = False,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     """Single source of truth for archive eligibility across collections and descendants."""
-    from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID
-    from akousmata_app.constellations import _collection_member_eligible
-
     if not _GENESIS_ID_RE.match(genesis_id):
         return False, "invalid", None
     if store.forgotten(genesis_id) is not None:
@@ -450,32 +535,9 @@ def archive_export_eligible(
     except (ValueError, OSError):
         return False, "withheld", None
 
-    genesis_layer = layers.get(genesis_id, {})
-    profile = (genesis_layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
-    if isinstance(profile, dict):
-        if _record_restricts_audio_playback(profile):
-            return False, "withheld", None
-        for pkey in ("privacy", "visibility", "disclosure", "audience", "scope"):
-            pval = profile.get(pkey)
-            if isinstance(pval, str) and pval.strip().lower() in {"private", "owner_local", "restricted", "incognito"}:
-                return False, "withheld", None
-        raw_cov = profile.get("covenant")
-        if isinstance(raw_cov, dict) and (set(raw_cov) & {"prose", "body", "full_text", "rules_text", "raw_text"}):
-            return False, "withheld", None
-
-    linked_aids = {
-        lid.removeprefix("urn:sfl:akousma:")
-        for lid in (summary.get("logical_ids") or [])
-        if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:")
-    }
-    if isinstance(summary.get("akousma_id"), str) and summary["akousma_id"]:
-        linked_aids.add(summary["akousma_id"])
-    for aid in sorted(linked_aids):
-        if store.forgotten(aid) is not None:
-            return False, "forgotten", None
-        local = store.get(aid)
-        if local is not None and not _collection_member_eligible(store, local):
-            return False, "withheld", None
+    status = _archive_visibility_status(store, summary, container, layers, disclosures)
+    if status:
+        return False, status, None
 
     pol_withheld, _reason = _archive_policy_withheld(
         container.manifest,
@@ -500,7 +562,7 @@ def _sanitize_layer_ext(ext: Any) -> dict[str, Any] | None:
         return None
     out: dict[str, Any] = {}
     for ns, payload in sorted(ext.items()):
-        if not isinstance(ns, str):
+        if _sanitize_text(ns) is None:
             continue
         if ns == "org.sonicfieldlabs.akousma/1" and isinstance(payload, dict):
             sfl_safe = {k: deepcopy(payload[k]) for k in _SAFE_SFL_EXT_KEYS if k in payload}
@@ -513,7 +575,7 @@ def _sanitize_layer_ext(ext: Any) -> dict[str, Any] | None:
                 }
                 sfl_safe["covenant"] = cov_safe
             if sfl_safe:
-                out[ns] = sfl_safe
+                out[ns] = _inspection_metadata(sfl_safe)
             continue
         if _is_sensitive_ext_key(ns):
             continue
@@ -812,6 +874,7 @@ def import_auditum(
     verify_signatures: bool = False,
     import_akousma: bool = False,
     audience: str | None = None,
+    policies: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Verify and ingest any ``.auditum`` archive (SFL profile OR external Tier 0).
 
@@ -833,7 +896,7 @@ def import_auditum(
     try:
         stored = store.put_auditum(
             raw, verify_signatures=verify_signatures, import_akousma=import_akousma, media_policy=media_policy,
-            audience=audience,
+            audience=audience, policies=policies,
         )
     except ValueError as exc:
         if "forgotten akousma" in str(exc):
@@ -861,6 +924,7 @@ def resolve_auditum_media(
     *,
     audience: str | None = None,
     now_utc: datetime | None = None,
+    policies: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve an embedded STORED media slice inside a stored ``.auditum`` archive.
 
@@ -873,7 +937,7 @@ def resolve_auditum_media(
     if not _MEDIA_ID_RE.match(media_id):
         raise ValueError(f"Invalid media_id: {media_id!r}")
 
-    summary, archive_path, container, layers, _ = store.verified_auditum(genesis_id)
+    summary, archive_path, container, layers, _ = store.verified_auditum(genesis_id, policies=policies)
     manifest = container.manifest
 
     media_entry = next(
@@ -967,8 +1031,11 @@ def inspect_auditum(
         raise ValueError(f"Invalid genesis_id: {genesis_id!r}")
     prefix = _normalize_root_path(root_path)
     try:
-        summary, archive_path, container, layers, disclosures = store.verified_auditum(genesis_id, policies=policies)
+        summary, _, container, layers, disclosures = store.verified_auditum(genesis_id, policies=policies)
     except KeyError:
+        return None
+    derived = any(layer.get("kind") == "derivation" and layer.get("source_genesis_ids") for layer in layers.values())
+    if derived and _archive_visibility_status(store, summary, container, layers, disclosures):
         return None
     manifest = container.manifest
     verify_report = auditum.verify_container(
@@ -998,7 +1065,7 @@ def inspect_auditum(
             "content_included",
         ):
             if opt_key in layer:
-                view[opt_key] = layer[opt_key]
+                view[opt_key] = _inspection_metadata(layer[opt_key])
         for text_key, text_limit in (
             ("subject", 512),
             ("title", 512),
@@ -1084,7 +1151,7 @@ def inspect_auditum(
     for entry in manifest.get("media") or []:
         if not isinstance(entry, dict):
             continue
-        item = deepcopy(entry)
+        item = _inspection_metadata(entry)
         mid = entry.get("id")
         playable = False
         denial_reason = None
@@ -1098,12 +1165,12 @@ def inspect_auditum(
             denial_reason = "ephemeral_local media is never served or exported"
         item["playable"] = playable
         if active_audiences:
-            item["active_audiences"] = active_audiences
+            item["active_audiences"] = _inspection_metadata(active_audiences)
         if revoked_audiences:
-            item["revoked_audiences"] = revoked_audiences
+            item["revoked_audiences"] = _inspection_metadata(revoked_audiences)
         if denial_reason is not None:
-            item["playback_denial"] = denial_reason
-        if playable and isinstance(mid, str):
+            item["playback_denial"] = _inspection_metadata(denial_reason)
+        if playable and _sanitize_text(mid) is not None and (audience is None or _sanitize_text(audience) is not None):
             item["media_url"] = f"{prefix}/api/auditum/{genesis_id}/media/{mid}"
             if audience is not None:
                 item["media_url"] += "?" + urlencode({"audience": audience})
@@ -1112,6 +1179,13 @@ def inspect_auditum(
     markdown = None
     if MARKDOWN_NAME in container.payloads:
         markdown = container.payloads[MARKDOWN_NAME].decode("utf-8", errors="replace")
+        # The canonical renderer backslash-escapes punctuation in layer prose.
+        # Check the original fields too, before any whitespace or escaping changes.
+        if any(
+            _sanitize_text(layer[key]) is None
+            for layer in layers.values() for key in ("subject", "summary", "title") if key in layer
+        ) or _sanitize_text(re.sub(r"\\([^\w\s]|_)", r"\1", markdown)) is None:
+            markdown = "[Preview redacted]"
 
     descendants = (
         store.auditum_descendants(
@@ -1122,8 +1196,9 @@ def inspect_auditum(
         if hasattr(store, "auditum_descendants")
         else []
     )
-    _ = archive_path
 
+    summary = _inspection_metadata(summary)
+    manifest = _inspection_metadata(manifest)
     return {
         "contract": AUDITUM_IO_CONTRACT,
         "genesis_id": genesis_id,
@@ -1135,14 +1210,14 @@ def inspect_auditum(
         "required_profiles": list(manifest.get("required_profiles") or []),
         "logical_ids": list(manifest.get("logical_ids") or []),
         "policy_status": policy_conformance["status"],
-        "policy_conformance": policy_conformance,
+        "policy_conformance": _inspection_metadata(policy_conformance),
         "descendants": descendants,
         "manifest": manifest,
         "summary": summary,
         "layers": layer_views,
         "disclosures": {
             "count": len(disclosure_views),
-            "items": disclosure_views,
+            "items": _inspection_metadata(disclosure_views),
         },
         "media": media_views,
         "markdown": markdown,

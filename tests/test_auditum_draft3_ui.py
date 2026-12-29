@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -13,13 +14,17 @@ from unittest.mock import patch
 
 import akousma
 import auditum
+from akousma.auditum_bridge import AUDITUM_AKOUSMA_PROFILE_ID, validate_auditum_akousma_profile
 import pytest
 from fastapi.testclient import TestClient
 
 from akousmata_app.auditum_io import (
+    archive_export_eligible,
     export_auditum,
     export_auditum_collection,
+    import_auditum,
     inspect_auditum,
+    resolve_auditum_media,
 )
 from akousmata_app.paths import open_store
 from akousmata_app.spectral_store import SpectralStore
@@ -171,6 +176,7 @@ def test_inspect_topological_order_rich_metadata_and_sanitized_ext(tmp_path: Pat
         store.put_auditum(packed)
         inspected = inspect_auditum(store, gid)
         assert inspected is not None
+        assert "Topological DAG test" in inspected["markdown"]
 
         layer_ids = [layer["layer_id"] for layer in inspected["layers"]]
         assert layer_ids == [gid, mid_id, leaf_id]
@@ -609,6 +615,21 @@ def test_descendants_hide_private_and_unverified_policy_children(tmp_path: Path)
             assert "SECRET_CHILD_ACTOR" not in serialized
             assert "POLICY_GATED_CHILD" not in serialized
 
+            policies = [auditum.validate_policy({
+                "schema": auditum.POLICY_SCHEMA,
+                "policy_id": "hidden-policy/1",
+                "source_document_sha256": hashlib.sha256(b"hidden-policy").hexdigest(),
+                "constraints": {},
+            })]
+            with patch.object(store, "verified_auditum", wraps=store.verified_auditum) as verify:
+                # Auditum rejects supplied policies with no matching reference.
+                children = store.auditum_descendants(src_gid, policies=policies)
+                assert [d["genesis_id"] for d in children] == [pol_gid]
+                assert children[0]["policy_status"] == "conformant"
+                assert {call.args[0] for call in verify.call_args_list} == {pub_gid, priv_gid, pol_gid}
+                assert all(call.kwargs["policies"] == policies for call in verify.call_args_list)
+            assert [d["genesis_id"] for d in store.auditum_descendants(src_gid)] == [pub_gid]
+
         from akousmata_app.server import app
 
         client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
@@ -748,9 +769,206 @@ def test_export_and_inspect_forward_policies_report_conformant(tmp_path: Path) -
             )
             assert exported["summary"]["policy_status"] == "conformant"
 
-            store.put_auditum(exported["archive_bytes"], policies=[allow_policy])
-            inspected = inspect_auditum(store, exported["genesis_id"], policies=[allow_policy])
+            gid = exported["genesis_id"]
+            indexed = store.put_auditum(exported["archive_bytes"])
+            assert indexed["policy_status"] == "unverified_external_policy"
+            ok, _, ctx = archive_export_eligible(store, gid, policies=[allow_policy])
+            assert ok and ctx["summary"]["policy_status"] == "conformant"
+            with patch.object(store, "auditum_descendants", wraps=store.auditum_descendants) as descendants:
+                inspected = inspect_auditum(store, gid, policies=[allow_policy])
+                assert descendants.call_args.kwargs["policies"] == [allow_policy]
             assert inspected is not None
             assert inspected["policy_status"] == "conformant"
             assert inspected["policy_conformance"]["policy_count"] == 1
             assert inspected["policy_conformance"]["violations"] == []
+            assert inspected["summary"]["policy_status"] == "conformant"
+            assert inspected["summary"]["policy_violations"] == []
+            assert store.get_auditum(gid) == indexed
+            with patch.object(store, "verified_auditum", wraps=store.verified_auditum) as verify:
+                result = import_auditum(store, exported["archive_bytes"], policies=[allow_policy])
+                verify.assert_called_once_with(gid, policies=[allow_policy])
+                assert result["summary"]["policy_status"] == "conformant"
+            unchecked = inspect_auditum(store, gid, policies=[])
+            assert unchecked["summary"]["policy_status"] == unchecked["policy_status"] == "unverified_external_policy"
+
+            denied = auditum.validate_policy({
+                **allow_policy,
+                "constraints": {"listening_modes": {"deny": ["voice-speech"]}},
+            })
+            assert archive_export_eligible(store, gid, policies=[denied]) == (False, "withheld", None)
+            with pytest.raises(ValueError, match="AUDITUM_E_POLICY_VIOLATION"):
+                inspect_auditum(store, gid, policies=[denied])
+            with pytest.raises(ValueError, match="AUDITUM_E_POLICY_VIOLATION"):
+                resolve_auditum_media(store, gid, "m0", policies=[denied])
+            with pytest.raises(ValueError, match="AUDITUM_E_POLICY_VIOLATION"):
+                export_auditum(store, rec["akousma_id"], projection="absent", include_audio=False, policies=[denied])
+
+
+def test_nested_sfl_visibility_excludes_descendants_from_inspection_and_routes(tmp_path: Path) -> None:
+    ns = AUDITUM_AKOUSMA_PROFILE_ID
+    store_dir = tmp_path / "store"
+    source = tmp_path / "source.auditum.d"
+    _, _, gid = auditum.init_bundle(source, subject="Public original")
+    restricted = [
+        {"listening_account": {"visibility": "private"}},
+        {"rights": {"consent_status": "restricted"}},
+        {"record": {"visibility": "private"}},
+        {"policy": {"visibility": "restricted"}},
+        {"policy": {"covenant": {"rules_applied": ["do_not_reveal:listener"]}}},
+        {"record": {"covenant": {"prose": "Withheld covenant"}}},
+        {"overlays": [{"payload": {"private": True}}]},
+        {"overlay": {"payload": {"audience": "owner_local"}}},
+        {"overlay": {"private_overlay": True}},
+        {"overlay": {"payload": {"key": "visibility", "value": "private"}}},
+        {"overlay": {"payload": {"key": "consent_status", "value": "restricted"}}},
+        {"overlay": {"payload": {"namespace": "private.note", "value": "withheld"}}},
+    ]
+    with patch.dict(os.environ, {"AKOUSMATA_PATH": str(store_dir), "AKOUSMATA_WATCHER": "0"}):
+        with open_store(store_dir) as store:
+            store.put_auditum(source)
+            hidden_ids = []
+            for i, payload in enumerate([*restricted, {"record": {"visibility": "public"}}]):
+                public = i == len(restricted)
+                marker = "visible" if public else "withheld-child"
+                profile = {
+                    "profile": ns,
+                    "akousma_id": f"akm_derived_{i}",
+                    "schema_version": "1.6.0",
+                    "provenance": {
+                        "source_type": "recorded", "origin": "file", "originating_app": "oida",
+                        "consent_status": "owned",
+                    },
+                    "lineage": {"parent_akousma_ids": []},
+                    "extensions": {"akousma": {ns: payload}},
+                }
+                overlay = payload.get("overlay")
+                if overlay:
+                    profile.pop("extensions")  # Restriction exists only on a later layer.
+                assert validate_auditum_akousma_profile(profile) == []
+                bundle = tmp_path / f"child-{i}.auditum.d"
+                _, _, child = auditum.init_bundle(bundle, subject=f"{marker} subject {i}", ext={ns: profile})
+                parent = child
+                if overlay:
+                    parent, _ = auditum.append_layer(bundle, {
+                        "kind": "annotation",
+                        "annotation_type": "curatorial",
+                        "target_layer_ids": [child],
+                        "actor": {"type": "human", "id": "curator"},
+                        "ext": {ns: {"overlay_kind": "annotation", "overlay_id": str(i), **overlay}},
+                    }, parent_ids=[child])
+                auditum.append_layer(bundle, {
+                    "kind": "derivation", "operation": "audio_variation",
+                    "reversibility": "irreversible", "new_subject": True,
+                    "source_genesis_ids": [gid], "actor": {"type": "model", "id": f"{marker}-actor-{i}"},
+                }, parent_ids=[parent])
+                assert store.put_auditum(bundle)["is_sfl_akousma"]
+                if public:
+                    visible_id = child
+                else:
+                    hidden_ids.append(child)
+                    assert archive_export_eligible(store, child) == (False, "withheld", None)
+                    assert inspect_auditum(store, child) is None
+
+            detail = inspect_auditum(store, gid, allow_unverified_external_policy=True)
+            assert [d["genesis_id"] for d in detail["descendants"]] == [visible_id]
+            assert "withheld-child" not in json.dumps(detail)
+            assert not any(child in json.dumps(detail) for child in hidden_ids)
+
+        from akousmata_app.server import app
+
+        client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+        for suffix in ("/descendants", ""):
+            response = client.get(f"/api/auditum/{gid}{suffix}")
+            assert response.status_code == 200
+            assert [d["genesis_id"] for d in response.json()["descendants"]] == [visible_id]
+            if suffix:
+                assert response.json()["total"] == 1
+            assert "withheld-child" not in response.text
+            assert not any(child in response.text for child in hidden_ids)
+
+        # A later local overlay can restrict the one remaining public child.
+        with open_store(store_dir) as store:
+            local = akousma.new_akousma(audio={"asset_id": "visible"}, originating_app="oida", summary="Visible")
+            local["akousma_id"] = profile["akousma_id"]
+            local["provenance"]["consent_status"] = "owned"
+            store.put(local)
+            assert len(store.auditum_descendants(gid)) == 1
+            store.append_overlay(local["akousma_id"], kind="annotation", payload={
+                "akousmata_curation": {"annotations_patch": {"listening_account": {"visibility": "private"}}},
+            })
+            assert store.auditum_descendants(gid) == []
+            assert inspect_auditum(store, gid)["descendants"] == []
+        assert client.get(f"/api/auditum/{gid}/descendants").json()["total"] == 0
+
+
+def test_inspect_filters_untrusted_text_across_the_complete_response(tmp_path: Path) -> None:
+    local = str(tmp_path / "withheld-take.wav")
+    encoded = base64.b64encode(_make_wav_bytes(20)).decode()
+    markers = [
+        local, "data:audio/wav;base64," + encoded, encoded, "Bearer short-example",
+        "sk-" + "example-only", "user:example@host.invalid", "password=example",
+        "token=example", "secret=example", "api_key=example",
+        "Authorization: Basic " + base64.b64encode(b"user:example").decode(),
+        "Authorization: " + hashlib.sha256(b"example").hexdigest(),
+        "https://example.org/withheld", "file:" + local,
+    ]
+    bundle = tmp_path / "filtered.auditum.d"
+    _, _, gid = auditum.init_bundle(bundle, subject="Take " + local)
+    auditum.append_layer(bundle, {
+        "kind": "observation",
+        "listener": {"type": "model", "id": "test"},
+        "time_basis": "unanchored",
+        "summary": "Preview " + markers[1] + " " + markers[3],
+        "tiers": [{
+            "name": "measurements",
+            "category": "signal_measurement",
+            "events": [
+                {"label": value, "basis": "measured", "value_status": "known", "value": value}
+                for value in markers
+            ] + [{"label": "clean", "basis": "measured", "value": "rain"}],
+        }],
+    }, parent_ids=[gid])
+    auditum.append_layer(bundle, {
+        "kind": "derivation", "operation": "audio_variation", "reversibility": "irreversible",
+        "new_subject": True, "source_genesis_ids": [gid],
+        "parameters": {
+            "steps": 12, "seed": {"nested": markers}, local: "also withheld",
+            "custom": [{"unreviewed": "arbitrary parameter", "values": markers}],
+            "guidance_scale": markers[3],
+        },
+    }, parent_ids=[gid])
+    with SpectralStore(tmp_path / "store") as store:
+        indexed = store.put_auditum(bundle)
+        assert local in indexed["subject"]
+        detail = inspect_auditum(store, gid)
+        assert store.get_auditum(gid) == indexed
+        serialized = json.dumps(detail)
+        assert not any(value in serialized for value in markers)
+        assert "withheld-take" not in serialized and "arbitrary parameter" not in serialized
+        assert "archive_path" not in detail["summary"]
+        assert detail["summary"]["genesis_id"] == gid
+        assert detail["markdown"] == "[Preview redacted]"
+        obs = next(layer for layer in detail["layers"] if layer["kind"] == "observation")
+        events = obs["tiers"][0]["events"]
+        assert all("value" not in e and "label" not in e for e in events[:-1])
+        assert events[-1] == {"label": "clean", "basis": "measured", "value": "rain"}
+        deriv = next(layer["derivation"] for layer in detail["layers"] if layer["kind"] == "derivation")
+        assert deriv["parameters"] == {"steps": 12}
+
+
+@pytest.mark.parametrize("kind", ["path", "credentials", "audio"])
+def test_inspect_redacts_subject_and_markdown_independently(tmp_path: Path, kind: str) -> None:
+    value = {
+        "path": str(tmp_path / "unlisted.wav"),
+        "credentials": "token=unlisted",
+        "audio": "data:audio/wav;base64," + base64.b64encode(_make_wav_bytes(12)).decode(),
+    }[kind]
+    bundle = tmp_path / "prose.auditum.d"
+    _, _, gid = auditum.init_bundle(bundle, subject=value)
+    with SpectralStore(tmp_path / "store") as store:
+        store.put_auditum(bundle)
+        detail = inspect_auditum(store, gid)
+        assert detail["summary"]["subject"] == "[redacted]"
+        assert "subject" not in detail["layers"][0]
+        assert detail["markdown"] == "[Preview redacted]"
+        assert value not in json.dumps(detail)

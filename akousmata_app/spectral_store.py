@@ -76,11 +76,11 @@ class SpectralStore(AkousmataStore):
             if not existed:
                 self._backfill_auditum_derivations()
 
-    def _backfill_auditum_derivations(self) -> None:
+    def _backfill_auditum_derivations(self, *, policies=None) -> None:
         rows = self.conn.execute("SELECT genesis_id FROM auditum_records").fetchall()
         for (gid,) in rows:
             try:
-                _, _, _, layers, _ = self.verified_auditum(gid)
+                _, _, _, layers, _ = self.verified_auditum(gid, policies=policies)
             except (KeyError, ValueError, OSError):
                 continue
             drows = _extract_derivation_rows(gid, layers)
@@ -129,10 +129,10 @@ class SpectralStore(AkousmataStore):
             )
         return super().put(record, **kwargs)
 
-    def put_auditum(self, path_or_bytes, **kwargs):
+    def put_auditum(self, path_or_bytes, *, policies=None, **kwargs):
         with self.write_transaction():
-            summary = super().put_auditum(path_or_bytes, **kwargs)
-            _, _, container, layers, _ = self.verified_auditum(summary["genesis_id"])
+            summary = super().put_auditum(path_or_bytes, policies=policies, **kwargs)
+            _, _, container, layers, _ = self.verified_auditum(summary["genesis_id"], policies=policies)
             if not layers:
                 layers, _ = _extract_layers_and_disclosures(container)
             self._replace_derivations(summary["genesis_id"], layers)
@@ -145,14 +145,14 @@ class SpectralStore(AkousmataStore):
         policies: list[Any] | None = None,
         allow_unverified_external_policy: bool = False,
     ) -> list[dict[str, Any]]:
-        from akousmata_app.auditum_io import archive_export_eligible
+        from akousmata_app.auditum_io import _inspection_metadata, archive_export_eligible
 
         if not isinstance(genesis_id, str) or not _SHA256_REF_RE.fullmatch(genesis_id):
             raise ValueError(f"Invalid genesis_id: {genesis_id!r}")
         visible = self._visible_archive.replace("auditum_records.", "r.")
         rows = self.conn.execute(
             f"""SELECT d.child_genesis_id, d.layer_id, d.operation, d.actor_id, d.created_at,
-                       r.subject, r.projection, r.profiles_json, r.created_at AS archive_created_at
+                       r.subject, r.projection, r.profiles_json, r.created_at AS archive_created_at, r.archive_sha256
                 FROM auditum_derivations AS d
                 JOIN auditum_records AS r ON r.genesis_id = d.child_genesis_id
                 WHERE d.source_genesis_id = ? AND {visible}
@@ -160,30 +160,36 @@ class SpectralStore(AkousmataStore):
             (genesis_id,),
         ).fetchall()
         out: list[dict[str, Any]] = []
-        eligibility_cache: dict[str, bool] = {}
+        visible_status: dict[str, str | None] = {}
         for row in rows:
             child_gid = row["child_genesis_id"]
-            if child_gid not in eligibility_cache:
-                allowed, _status, _ctx = archive_export_eligible(
+            if child_gid not in visible_status:
+                allowed, _, ctx = archive_export_eligible(
                     self,
                     child_gid,
                     policies=policies,
                     allow_unverified_external_policy=allow_unverified_external_policy,
                 )
-                eligibility_cache[child_gid] = allowed
-            if not eligibility_cache[child_gid]:
+                # Never disclose fields from an index row for a replaced snapshot.
+                visible_status[child_gid] = (
+                    ctx["summary"]["policy_status"]
+                    if allowed and ctx and ctx["summary"]["archive_sha256"] == row["archive_sha256"]
+                    else None
+                )
+            if visible_status[child_gid] is None:
                 continue
             profiles = json.loads(row["profiles_json"]) if row["profiles_json"] else []
-            out.append({
+            out.append(_inspection_metadata({
                 "genesis_id": child_gid,
                 "layer_id": row["layer_id"],
                 "operation": row["operation"],
                 "actor_id": row["actor_id"],
                 "created_at": row["created_at"] or row["archive_created_at"],
                 "subject": row["subject"],
+                "policy_status": visible_status[child_gid],
                 "projection": row["projection"],
                 "profiles": profiles if isinstance(profiles, list) else [],
-            })
+            }))
         return out
 
     def forget_auditum(self, genesis_id: str, *args, **kwargs):
