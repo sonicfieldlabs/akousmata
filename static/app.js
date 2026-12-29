@@ -11,6 +11,9 @@ const state = {
   graph: null,
   research: null,
   settings: null,
+  auditums: [],
+  auditumSelected: null,
+  auditumChecked: new Set(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -56,7 +59,7 @@ async function apiForm(path, form) {
 
 /* ── tabs ─────────────────────────────────────────────────────────────── */
 
-const TABS = ["library", "constellations", "timeline", "runs", "graph", "map", "wiki", "diary", "research", "audit", "settings"];
+const TABS = ["library", "constellations", "timeline", "runs", "graph", "map", "wiki", "diary", "research", "audit", "auditum", "settings"];
 
 $("tabs").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-tab]");
@@ -72,6 +75,7 @@ $("tabs").addEventListener("click", (event) => {
   if (state.tab === "wiki") loadWiki();
   if (state.tab === "diary") loadDiary();
   if (state.tab === "audit") { loadAudit(); loadPacks(); }
+  if (state.tab === "auditum") loadAuditums();
   if (state.tab === "settings") loadSettings();
 });
 
@@ -880,6 +884,55 @@ function renderDetail(data) {
   });
   conRow.append(conSelect, conAdd);
   pane.append(conRow);
+
+  // portable .auditum export (defaults to redacted, fail-closed)
+  const audSec = el("div", "section");
+  audSec.append(el("h2", "", "export .auditum"));
+  const audRow = el("div", "row");
+  const projSel = el("select");
+  for (const opt of ["redacted", "absent", "thin", "full"]) projSel.append(new Option(opt, opt));
+  projSel.value = "redacted";
+  const incAudio = el("input");
+  incAudio.type = "checkbox";
+  incAudio.checked = false;
+  const incLabel = el("label", "note", " include audio");
+  incLabel.prepend(incAudio);
+  const relAudInput = el("input");
+  relAudInput.type = "text";
+  relAudInput.placeholder = "release audience (optional)";
+  relAudInput.style.width = "190px";
+  const audExpBtn = el("button", "btn", "download .auditum");
+  const audExpNote = el("span", "note");
+  projSel.addEventListener("change", () => {
+    if (projSel.value === "absent") incAudio.checked = false;
+  });
+  audExpBtn.addEventListener("click", async () => {
+    audExpBtn.disabled = true;
+    audExpNote.textContent = "exporting…";
+    try {
+      const payload = {
+        akousma_id: record.akousma_id,
+        projection: projSel.value,
+        include_audio: incAudio.checked,
+        local_only: projSel.value === "full" && !relAudInput.value.trim(),
+      };
+      if (relAudInput.value.trim()) payload.media_release_audience = relAudInput.value.trim();
+      const result = await api("/api/auditum/export", { method: "POST", body: JSON.stringify(payload) });
+      const blob = base64ToBlob(result.archive_base64 || "", "application/vnd.auditum+zip");
+      const safeName = `${record.akousma_id}.${result.projection}.auditum`.replace(/[^A-Za-z0-9._-]+/g, "_");
+      downloadBlob(blob, safeName);
+      audExpNote.textContent = `${result.projection} · ${result.bytes} B`;
+      toast(`exported ${safeName}`);
+    } catch (error) {
+      audExpNote.textContent = error.message;
+      toast(error.message);
+    } finally {
+      audExpBtn.disabled = false;
+    }
+  });
+  audRow.append(projSel, incLabel, relAudInput, audExpBtn, audExpNote);
+  audSec.append(audRow);
+  pane.append(audSec);
 }
 
 for (const id of ["f-text", "f-app", "f-origin", "f-class", "f-listener", ...ACCESS_FACETS.map(k => "f-" + k)]) {
@@ -1043,6 +1096,17 @@ async function openConstellation(id) {
     } catch (error) { toast(error.message); }
   });
   actions.append(exportButton);
+  const colExportButton = el("button", "btn", "export .auditum collection");
+  colExportButton.addEventListener("click", async () => {
+    try {
+      const result = await api(`/api/constellations/${con.id}/auditum-collection`);
+      const blob = new Blob([JSON.stringify(result.collection, null, 2) + "\n"], { type: "application/json" });
+      const safeName = `${con.id}.auditum-collection.json`.replace(/[^A-Za-z0-9._-]+/g, "_");
+      downloadBlob(blob, safeName);
+      toast(`exported ${result.collection.members.length} member(s)`);
+    } catch (error) { toast(error.message); }
+  });
+  actions.append(colExportButton);
   const remove = el("button", "btn danger", "delete");
   remove.addEventListener("click", async () => {
     if (!confirm("Delete this constellation? The memories themselves stay in the library.")) return;
@@ -2004,6 +2068,405 @@ $("r-start").addEventListener("click", async () => {
     log.append(row);
     log.scrollTop = log.scrollHeight;
   };
+});
+
+/* ── auditum (.auditum v1.0-draft3 archives) ────────────────────────── */
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function base64ToBlob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+function safeMediaUrl(url) {
+  if (typeof url !== "string") return null;
+  if (!url.startsWith("/") || url.startsWith("//") || /[\s\\]/.test(url)) return null;
+  return url;
+}
+
+function shortId(id) {
+  if (typeof id !== "string") return "?";
+  const body = id.startsWith("sha256:") ? id.slice(7) : id;
+  return body.length > 14 ? `${body.slice(0, 12)}…` : body;
+}
+
+function updateAuditumSelectionCount() {
+  const count = state.auditumChecked.size;
+  $("aud-sel-count").textContent = `${count} selected`;
+  $("aud-export-col").disabled = count === 0;
+}
+
+function reconBadgeClass(value) {
+  if (value === "non_invertible_summary") return "badge aud-badge-ok";
+  if (value === "low_res_spectral") return "badge aud-badge-warn";
+  return "badge aud-badge-bad";
+}
+
+function policyBadgeClass(status) {
+  if (status === "conformant") return "badge aud-badge-ok";
+  if (status === "non_conformant") return "badge aud-badge-bad";
+  if (status === "unverified_external_policy" || status === "partial") return "badge aud-badge-warn";
+  return "badge";
+}
+
+function auditumFilterParams() {
+  const params = new URLSearchParams();
+  const profile = $("aud-profile").value.trim();
+  if (profile) params.set("profile", profile);
+  if ($("aud-projection").value) params.set("projection", $("aud-projection").value);
+  if ($("aud-origin").value) params.set("is_sfl_akousma", $("aud-origin").value);
+  return params;
+}
+
+let auditumLoadSeq = 0;
+async function loadAuditums() {
+  const seq = ++auditumLoadSeq;
+  const list = $("aud-list");
+  try {
+    const data = await api(`/api/auditum?${auditumFilterParams()}`);
+    if (seq !== auditumLoadSeq) return;
+    state.auditums = data.records || [];
+    list.replaceChildren();
+    if (!state.auditums.length) {
+      list.append(el("div", "empty", "no .auditum archives indexed yet — drop one above to verify and browse"));
+      return;
+    }
+    for (const item of state.auditums) {
+      const rowWrap = el("div", "rec" + (item.genesis_id === state.auditumSelected ? " active" : ""));
+      const inner = el("div", "aud-row");
+      const chk = el("input");
+      chk.type = "checkbox";
+      chk.checked = state.auditumChecked.has(item.genesis_id);
+      chk.ariaLabel = `select ${item.subject || item.genesis_id}`;
+      chk.addEventListener("click", (ev) => ev.stopPropagation());
+      chk.addEventListener("change", () => {
+        if (chk.checked) state.auditumChecked.add(item.genesis_id);
+        else state.auditumChecked.delete(item.genesis_id);
+        updateAuditumSelectionCount();
+      });
+
+      const body = el("div", "aud-body");
+      const line1 = el("div", "line1");
+      line1.append(el("span", "summ", item.subject || shortId(item.genesis_id)));
+      line1.append(el("span", "when", (item.created_at || "").slice(0, 16).replace("T", " ")));
+
+      const line2 = el("div", "line2");
+      line2.append(el("span", "badge", item.projection || "absent"));
+      line2.append(el("span", "badge", item.is_sfl_akousma ? "sfl akousma" : "external"));
+      if (item.policy_status && item.policy_status !== "none") {
+        line2.append(el("span", policyBadgeClass(item.policy_status), item.policy_status.replaceAll("_", " ")));
+      }
+      if (item.layer_count) line2.append(el("span", "minitag", `${item.layer_count} layer(s)`));
+      if (item.has_disputes) line2.append(el("span", "minitag", "≠ dispute"));
+      if (item.has_absences) line2.append(el("span", "minitag", "∅ absence"));
+      if ((item.source_genesis_ids || []).length) line2.append(el("span", "minitag", `⭡${item.source_genesis_ids.length} src`));
+      for (const prof of (item.profiles || []).slice(0, 3)) {
+        line2.append(el("span", "minitag", prof));
+      }
+      body.append(line1, line2);
+      inner.append(chk, body);
+      rowWrap.append(inner);
+      rowWrap.addEventListener("click", () => selectAuditum(item.genesis_id));
+      list.append(rowWrap);
+    }
+    updateAuditumSelectionCount();
+  } catch (error) {
+    list.replaceChildren(el("div", "empty", error.message));
+  }
+}
+
+async function selectAuditum(genesisId) {
+  state.auditumSelected = genesisId;
+  loadAuditums();
+  const pane = $("aud-detail");
+  pane.replaceChildren(el("div", "empty", "verifying archive…"));
+  try {
+    const data = await api(`/api/auditum/${encodeURIComponent(genesisId)}`);
+    renderAuditumDetail(data);
+  } catch (error) {
+    pane.replaceChildren(el("div", "empty", error.message));
+  }
+}
+
+function renderAuditumDetail(data) {
+  const pane = $("aud-detail");
+  pane.replaceChildren();
+  pane.append(el("h3", "", (data.summary && data.summary.subject) || data.genesis_id));
+  pane.append(el("div", "mono note", data.genesis_id));
+
+  const grid = el("div", "kv");
+  kvRow(grid, "archive sha256", data.archive_sha256 || "—");
+  kvRow(grid, "projection", data.projection || "—");
+  kvRow(grid, "pruning", (data.summary && data.summary.pruning) || "—");
+  kvRow(grid, "policy status", data.policy_status || "none");
+  kvRow(grid, "profiles", (data.profiles || []).join(", ") || "—");
+  if ((data.logical_ids || []).length) kvRow(grid, "logical ids", data.logical_ids.join(", "));
+  if (data.akousma_id) {
+    const akSpan = el("span", "link", data.akousma_id);
+    akSpan.addEventListener("click", () => {
+      document.querySelector('[data-tab="library"]').click();
+      selectRecord(data.akousma_id);
+    });
+    grid.append(el("span", "k", "akousma id"), akSpan);
+  }
+  pane.append(grid);
+
+  // Policy conformance panel
+  const pol = data.policy_conformance || {};
+  const polSec = el("div", "section");
+  polSec.append(el("h2", "", "policy conformance"));
+  const polRow = el("div", "row");
+  polRow.append(el("span", policyBadgeClass(pol.status || "none"), (pol.status || "none").replaceAll("_", " ")));
+  polRow.append(el("span", "note", `${pol.policy_count || 0} checked · ${(pol.violations || []).length} violation(s) · ${pol.unverified_external_count || 0} unverified external`));
+  polSec.append(polRow);
+  for (const v of pol.violations || []) {
+    polSec.append(el("div", "note mono", `${v.code || "AUDITUM_E_POLICY_VIOLATION"} · ${v.rule || ""} · ${v.policy_id || ""}`));
+  }
+  pane.append(polSec);
+
+  // Media section (root_path-aware media_url)
+  const mediaSec = el("div", "section");
+  mediaSec.append(el("h2", "", "media"));
+  if (!(data.media || []).length) {
+    mediaSec.append(el("div", "note", "no media entries declared"));
+  }
+  for (const entry of data.media || []) {
+    const mBox = el("div", "aud-layer");
+    const mHead = el("div", "aud-layer-head");
+    mHead.append(el("span", "mono", entry.id || "m?"));
+    mHead.append(el("span", "badge", entry.status || "unknown"));
+    if (entry.mime) mHead.append(el("span", "note", entry.mime));
+    if (typeof entry.bytes === "number") mHead.append(el("span", "note", `${entry.bytes} B`));
+    if (entry.absence_kind) mHead.append(el("span", "badge aud-badge-warn", entry.absence_kind));
+    mBox.append(mHead);
+    const verifiedUrl = entry.playable ? safeMediaUrl(entry.media_url) : null;
+    if (verifiedUrl) {
+      const audioEl = el("audio");
+      audioEl.controls = true;
+      audioEl.src = verifiedUrl;
+      mBox.append(audioEl);
+    } else if (entry.playback_denial) {
+      mBox.append(el("div", "note", entry.playback_denial));
+    }
+    if ((entry.active_audiences || []).length) {
+      mBox.append(el("div", "note", `active audiences: ${entry.active_audiences.join(", ")}`));
+    }
+    if ((entry.revoked_audiences || []).length) {
+      mBox.append(el("div", "note", `revoked audiences: ${entry.revoked_audiences.join(", ")}`));
+    }
+    mediaSec.append(mBox);
+  }
+  pane.append(mediaSec);
+
+  // Topological DAG layer timeline
+  const layerSec = el("div", "section");
+  layerSec.append(el("h2", "", `layers (${(data.layers || []).length}, topological DAG order)`));
+  for (const layer of data.layers || []) {
+    const card = el("div", "aud-layer");
+    const head = el("div", "aud-layer-head");
+    const kindLabel = layer.subtype ? `${layer.kind}/${layer.subtype}` : (layer.kind || "layer");
+    head.append(el("span", "badge", kindLabel));
+    head.append(el("span", "mono note", shortId(layer.layer_id)));
+    if (layer.created_at) head.append(el("span", "note", layer.created_at));
+    if ((layer.parent_ids || []).length) {
+      head.append(el("span", "minitag mono", `parents: ${layer.parent_ids.map(shortId).join(", ")}`));
+    }
+    card.append(head);
+
+    if (layer.subject || layer.title || layer.summary) {
+      card.append(el("div", "", layer.subject || layer.title || layer.summary));
+    }
+
+    const meta = el("div", "aud-layer-meta");
+    if (layer.listener) {
+      meta.append(el("span", "minitag", `listener: ${layer.listener.type || "?"}:${layer.listener.id || "?"}`));
+    }
+    if (layer.actor) {
+      meta.append(el("span", "minitag", `actor: ${layer.actor.type || "?"}:${layer.actor.id || "?"}`));
+    }
+    if (layer.mode_frame) {
+      const mfParts = [layer.mode_frame.family, layer.mode_frame.mode_id, layer.mode_frame.role].filter(Boolean);
+      meta.append(el("span", "badge", `mode: ${mfParts.join(" · ")}`));
+    }
+    if (layer.listening_mode && !layer.mode_frame) {
+      meta.append(el("span", "badge", `mode: ${layer.listening_mode}`));
+    }
+    if (layer.policy_id) {
+      meta.append(el("span", "badge", `policy: ${layer.policy_id}`));
+    }
+    if (layer.content_included === false) {
+      meta.append(el("span", "minitag", "content_included: false"));
+    }
+    if (layer.status) meta.append(el("span", "badge", layer.status));
+    if (meta.childNodes.length) card.append(meta);
+
+    if ((layer.tiers || []).length) {
+      const tierWrap = el("div", "aud-layer-meta");
+      for (const tier of layer.tiers) {
+        const tBits = [tier.name || "tier"];
+        if (tier.category) tBits.push(`[${tier.category}]`);
+        if (tier.submode) tBits.push(`(${tier.submode})`);
+        tBits.push(`${(tier.events || []).length} ev`);
+        tierWrap.append(el("span", "minitag", tBits.join(" ")));
+      }
+      card.append(tierWrap);
+    }
+
+    if ((layer.feature_refs || []).length) {
+      for (const fref of layer.feature_refs) {
+        const fRow = el("div", "aud-feature");
+        fRow.append(el("span", "mono", fref.kind || "feature"));
+        if (fref.representation_class) fRow.append(el("span", "badge", fref.representation_class));
+        if (fref.dtype) fRow.append(el("span", "minitag mono", fref.dtype));
+        const recon = fref.reconstructability || fref.effective_reconstructability || "unknown";
+        fRow.append(el("span", reconBadgeClass(recon), recon.replaceAll("_", " ")));
+        if (fref.reidentification_risk) fRow.append(el("span", "minitag", `re-id: ${fref.reidentification_risk}`));
+        card.append(fRow);
+      }
+    }
+
+    if (layer.derivation) {
+      const d = layer.derivation;
+      const dBox = el("div", "aud-layer-meta");
+      if (d.operation) dBox.append(el("span", "badge", `op: ${d.operation}`));
+      if (d.reversibility) dBox.append(el("span", "minitag", d.reversibility));
+      if (d.model || d.model_id) dBox.append(el("span", "minitag", `model: ${d.model || d.model_id}`));
+      for (const sgid of d.source_genesis_ids || []) {
+        const sLink = el("span", "link mono minitag", `src: ${shortId(sgid)}`);
+        sLink.title = sgid;
+        sLink.addEventListener("click", () => selectAuditum(sgid));
+        dBox.append(sLink);
+      }
+      card.append(dBox);
+    }
+
+    if (layer.ext) {
+      const det = el("details");
+      det.append(el("summary", "note", `ext (${Object.keys(layer.ext).join(", ")})`));
+      det.append(el("pre", "aud-pre", JSON.stringify(layer.ext, null, 2)));
+      card.append(det);
+    }
+    layerSec.append(card);
+  }
+  pane.append(layerSec);
+
+  // Derivative descendants indexed from derivation.source_genesis_ids
+  const descSec = el("div", "section linklist");
+  descSec.append(el("h2", "", `derivative descendants (${(data.descendants || []).length})`));
+  if (!(data.descendants || []).length) {
+    descSec.append(el("div", "note", "no indexed derivative archives reference this genesis id"));
+  } else {
+    for (const desc of data.descendants) {
+      const row = el("div", "sim-row");
+      const link = el("span", "link", desc.subject || shortId(desc.genesis_id));
+      link.addEventListener("click", () => selectAuditum(desc.genesis_id));
+      row.append(link);
+      if (desc.operation) row.append(el("span", "badge", desc.operation));
+      if (desc.actor_id) row.append(el("span", "minitag", desc.actor_id));
+      row.append(el("span", "minitag", desc.projection || "absent"));
+      descSec.append(row);
+    }
+  }
+  pane.append(descSec);
+
+  // Disclosures metadata (never prints secret payloads)
+  const discSec = el("div", "section");
+  const discItems = (data.disclosures && data.disclosures.items) || [];
+  discSec.append(el("h2", "", `disclosures (${discItems.length})`));
+  if (!discItems.length) {
+    discSec.append(el("div", "note", "none present in this projection"));
+  } else {
+    for (const item of discItems) {
+      discSec.append(el("div", "note mono", `${shortId(item.disclosure_id)} · ${item.audience || "?"} · ${item.category || "?"}`));
+    }
+  }
+  pane.append(discSec);
+
+  if (data.markdown) {
+    const mdSec = el("div", "section");
+    const det = el("details");
+    det.append(el("summary", "note", "AUDITUM.md preview (raw text)"));
+    det.append(el("pre", "aud-pre", data.markdown));
+    mdSec.append(det);
+    pane.append(mdSec);
+  }
+}
+
+async function importAuditumFile(file) {
+  const status = $("aud-import-status");
+  if (!file) { status.textContent = "choose a .auditum file first"; return; }
+  const params = new URLSearchParams();
+  if ($("aud-verify-sigs").checked) params.set("verify_signatures", "true");
+  if ($("aud-import-akousma").checked) params.set("import_akousma", "true");
+  status.textContent = `importing ${file.name}…`;
+  try {
+    const response = await fetch(appPath(`/api/auditum/import?${params}`), {
+      method: "POST",
+      headers: { "Content-Type": "application/vnd.auditum+zip" },
+      body: file,
+    });
+    if (!response.ok) {
+      let detail = response.statusText;
+      try { detail = (await response.json()).detail || detail; } catch {}
+      throw new Error(detail);
+    }
+    const result = await response.json();
+    status.textContent = `imported ${shortId(result.genesis_id)} (${result.projection})`;
+    toast(`imported ${shortId(result.genesis_id)}`);
+    $("aud-file").value = "";
+    await loadAuditums();
+    selectAuditum(result.genesis_id);
+  } catch (error) {
+    status.textContent = error.message;
+    toast(error.message);
+  }
+}
+
+$("aud-import-btn").addEventListener("click", () => importAuditumFile($("aud-file").files[0] || null));
+const audDropzone = $("aud-dropzone");
+audDropzone.addEventListener("dragover", (ev) => { ev.preventDefault(); audDropzone.classList.add("dragover"); });
+audDropzone.addEventListener("dragleave", () => audDropzone.classList.remove("dragover"));
+audDropzone.addEventListener("drop", (ev) => {
+  ev.preventDefault();
+  audDropzone.classList.remove("dragover");
+  const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (file) importAuditumFile(file);
+});
+
+for (const id of ["aud-profile", "aud-projection", "aud-origin"]) {
+  $(id).addEventListener(id === "aud-profile" ? "input" : "change", () => loadAuditums());
+}
+$("aud-refresh").addEventListener("click", () => loadAuditums());
+$("aud-export-col").addEventListener("click", async () => {
+  const genesisIds = Array.from(state.auditumChecked);
+  if (!genesisIds.length) return;
+  try {
+    const result = await api("/api/auditum/collection", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `Selected Auditum collection (${genesisIds.length})`,
+        collection_kind: "constellation",
+        genesis_ids: genesisIds,
+      }),
+    });
+    const blob = new Blob([JSON.stringify(result.collection, null, 2) + "\n"], { type: "application/json" });
+    downloadBlob(blob, `${result.collection.collection_id}.auditum-collection.json`);
+    toast(`exported collection with ${result.collection.members.length} member(s)`);
+  } catch (error) {
+    toast(error.message);
+  }
 });
 
 /* ── settings ─────────────────────────────────────────────────────────── */

@@ -26,20 +26,20 @@ requires-dist = [
 
 [[package]]
 name = "akousma"
-version = "0.12.0"
-source = { path = "vendor/akousma-0.12.0-py3-none-any.whl" }
+version = "0.13.0"
+source = { path = "vendor/akousma-0.13.0-py3-none-any.whl" }
 dependencies = [
     { name = "auditum" },
     { name = "jsonschema" },
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "akousma-0.12.0-py3-none-any.whl", hash = "sha256:53add4fd0232c6e55b2603f2fda618262ddedc240a2587a23e7e00f61da9fcc3" },
+    { filename = "akousma-0.13.0-py3-none-any.whl", hash = "sha256:279e66dc54aa2e5ffb22fc537e7d6109a423bffab1530daab523bbd5d69280a5" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "auditum", specifier = ">=0.2.0" },
+    { name = "auditum", specifier = ">=0.3.0" },
     { name = "jsonschema", specifier = ">=4.22" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "referencing", specifier = ">=0.35" },
@@ -48,7 +48,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "akousmata"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "akouo-contract" },
@@ -72,8 +72,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "akouo-contract", path = "vendor/akouo_contract-0.13.2-py3-none-any.whl" },
-    { name = "akousma", path = "vendor/akousma-0.12.0-py3-none-any.whl" },
-    { name = "auditum", path = "vendor/auditum-0.2.0-py3-none-any.whl" },
+    { name = "akousma", path = "vendor/akousma-0.13.0-py3-none-any.whl" },
+    { name = "auditum", path = "vendor/auditum-0.3.0-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.139" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.12,<3" },
@@ -128,10 +128,10 @@ wheels = [
 
 [[package]]
 name = "auditum"
-version = "0.2.0"
-source = { path = "vendor/auditum-0.2.0-py3-none-any.whl" }
+version = "0.3.0"
+source = { path = "vendor/auditum-0.3.0-py3-none-any.whl" }
 wheels = [
-    { filename = "auditum-0.2.0-py3-none-any.whl", hash = "sha256:92622f94a75f5d8b639e2a7984240ecb7439c1f20af52548dad3e423754714b0" },
+    { filename = "auditum-0.3.0-py3-none-any.whl", hash = "sha256:29e69767ebe1af2ed8db4a12cc3a78285fb93853dfe1d3076ff3df66d6f7161a" },
 ]
 
 [package.metadata]

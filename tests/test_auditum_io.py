@@ -241,13 +241,28 @@ class AuditumIOTests(unittest.TestCase):
         self.assertEqual(refused.status_code, 400)
         self.assertIn("media_release", refused.json()["detail"])
 
-        # Redacted export with include_audio=False succeeds and strips all sensitive disclosures + overlay GPS.
+        # Under auditum 0.3.0, non-local export of a covenant policy_ref without a matching
+        # auditum.policy/1 document fails closed unless explicitly opted in.
+        unverified_refused = self.client.post(
+            "/api/auditum/export",
+            json={
+                "akousma_id": self.parent_id,
+                "projection": "redacted",
+                "include_audio": False,
+            },
+        )
+        self.assertEqual(unverified_refused.status_code, 400)
+        self.assertIn("AUDITUM_E_POLICY_VIOLATION", unverified_refused.json()["detail"])
+
+        # Redacted export with include_audio=False succeeds when caller opts in for legacy policy_ref
+        # and strips all sensitive disclosures + overlay GPS.
         redacted_resp = self.client.post(
             "/api/auditum/export",
             json={
                 "akousma_id": self.parent_id,
                 "projection": "redacted",
                 "include_audio": False,
+                "allow_unverified_external_policy": True,
             },
         )
         self.assertEqual(redacted_resp.status_code, 200, redacted_resp.text)
@@ -278,6 +293,7 @@ class AuditumIOTests(unittest.TestCase):
                 "media_release_audience": "public",
                 "media_release_authority": "harbor-covenant/1",
                 "media_release_basis": "owner-explicit-release",
+                "allow_unverified_external_policy": True,
             },
         )
         self.assertEqual(released_resp.status_code, 200, released_resp.text)
@@ -570,7 +586,13 @@ class AuditumIOTests(unittest.TestCase):
             store.put(rec)
             with self.assertRaisesRegex(ValueError, "resolvers"):
                 export_auditum(store, self.parent_id, projection="thin")
-            thin = export_auditum(store, self.parent_id, projection="thin", external_resolvers=resolvers)
+            thin = export_auditum(
+                store,
+                self.parent_id,
+                projection="thin",
+                external_resolvers=resolvers,
+                allow_unverified_external_policy=True,
+            )
             self.assertEqual(thin["manifest"]["media"][0]["resolvers"], resolvers)
             path = Path(self.tmp.name) / "thin.auditum"
             path.write_bytes(thin["archive_bytes"])
@@ -579,7 +601,10 @@ class AuditumIOTests(unittest.TestCase):
             self.assertNotIn(b"0.198732", b"".join(data.payloads.values()))
         body = {"akousma_id": self.parent_id, "projection": "thin"}
         self.assertEqual(self.client.post("/api/auditum/export", json=body).status_code, 400)
-        response = self.client.post("/api/auditum/export", json={**body, "external_resolvers": resolvers})
+        response = self.client.post(
+            "/api/auditum/export",
+            json={**body, "external_resolvers": resolvers, "allow_unverified_external_policy": True},
+        )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["manifest"]["media"][0]["status"], "external")
 
