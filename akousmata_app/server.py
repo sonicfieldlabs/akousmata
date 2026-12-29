@@ -1881,6 +1881,7 @@ class AuditumExportBody(BaseModel):
     strip_audiences: list[str] | None = None
     external_resolvers: list[str] | None = None
     authority: str | None = Field(default=None, max_length=512)
+    allow_unverified_external_policy: StrictBool = False
 
 
 def _parse_byte_range(header_value: str, total_size: int) -> tuple[int, int] | None:
@@ -1942,6 +1943,7 @@ def auditum_export(body: AuditumExportBody) -> dict[str, Any]:
                 strip_audiences=body.strip_audiences,
                 external_resolvers=body.external_resolvers,
                 authority=body.authority,
+                allow_unverified_external_policy=body.allow_unverified_external_policy,
             )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -2059,17 +2061,90 @@ def auditum_list(
 
 
 @app.get("/api/auditum/{genesis_id}")
-def auditum_detail(genesis_id: str, audience: str | None = None) -> dict[str, Any]:
+def auditum_detail(
+    genesis_id: str,
+    request: Request,
+    audience: str | None = None,
+    allow_unverified_external_policy: bool = False,
+) -> dict[str, Any]:
     from akousmata_app.auditum_io import inspect_auditum
 
     try:
         with open_store() as store:
-            found = inspect_auditum(store, genesis_id, audience=audience)
+            found = inspect_auditum(
+                store,
+                genesis_id,
+                audience=audience,
+                root_path=request.scope.get("root_path") or "",
+                allow_unverified_external_policy=allow_unverified_external_policy,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if found is None:
         raise HTTPException(status_code=404, detail=f"auditum not found: {genesis_id}")
     return found
+
+
+@app.get(
+    "/api/auditum/{genesis_id}/descendants",
+    dependencies=[Depends(_require_workspace_binding)],
+)
+def auditum_descendants_route(
+    genesis_id: str,
+    allow_unverified_external_policy: bool = False,
+) -> dict[str, Any]:
+    from akousmata_app.auditum_io import AUDITUM_IO_CONTRACT
+
+    try:
+        with open_store() as store:
+            items = store.auditum_descendants(
+                genesis_id,
+                allow_unverified_external_policy=allow_unverified_external_policy,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "contract": AUDITUM_IO_CONTRACT,
+        "genesis_id": genesis_id,
+        "descendants": items,
+        "total": len(items),
+    }
+
+
+class AuditumCollectionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    collection_id: str | None = Field(default=None, min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=512)
+    description: str | None = Field(default=None, max_length=4096)
+    collection_kind: str = Field(default="constellation", max_length=64)
+    akousma_ids: list[str] = Field(default_factory=list, max_length=500)
+    genesis_ids: list[str] = Field(default_factory=list, max_length=500)
+    allow_unverified_external_policy: StrictBool = False
+
+
+@app.post(
+    "/api/auditum/collection",
+    dependencies=[Depends(_require_workspace_binding)],
+)
+def auditum_collection_export(body: AuditumCollectionBody) -> dict[str, Any]:
+    from akousmata_app.auditum_io import export_auditum_collection
+
+    try:
+        with open_store() as store:
+            collection = export_auditum_collection(
+                store,
+                title=body.title,
+                collection_id=body.collection_id,
+                description=body.description,
+                collection_kind=body.collection_kind,
+                akousma_ids=body.akousma_ids,
+                genesis_ids=body.genesis_ids,
+                allow_unverified_external_policy=body.allow_unverified_external_policy,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"collection": collection}
 
 
 @app.get("/api/auditum/{genesis_id}/media/{media_id}")

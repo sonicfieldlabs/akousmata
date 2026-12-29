@@ -1,12 +1,14 @@
 # akousmata — the listening navigator
 
-Akousmata (`0.10.3`, built on `akousma 0.11.2` and `akouo-contract 0.13.2`; see
-[CHANGELOG.md](CHANGELOG.md) for release history) is the local-first library and
-run navigator for the Listening Stack. It recalls listening runs and circuits
-(`/api/runs`, `/api/circuits`, with a Runs tab drawing cords, knots, and ties),
-opens tabs and individual runs directly from URLs, and includes a private
-inscription reader and versioned owner APIs for text works, source registries,
-projections, comparison, selected export, and prepared returns
+Akousmata (`0.12.0`, built on `auditum 0.3.0`, `akousma 0.13.0`, and
+`akouo-contract 0.13.2`; see [CHANGELOG.md](CHANGELOG.md) for release history)
+is the local-first library and run navigator for the Listening Stack. It
+recalls listening runs and circuits (`/api/runs`, `/api/circuits`, with a Runs
+tab drawing cords, knots, and ties), browses, imports, inspects, and exports
+portable `.auditum` archives (`v1.0-draft3`), opens tabs and individual runs
+directly from URLs, and includes a private inscription reader and versioned
+owner APIs for text works, source registries, projections, comparison, selected
+export, and prepared returns
 ([Inscriptions and textual works](docs/representations.md)).
 
 Centaur workspace launches set an immutable workspace ID and process generation.
@@ -77,6 +79,18 @@ models and runs no agents** — it is the quiet room of the Listening Stack:
   counted and attributed, never described — and the commitments it carries),
   and one click filters the library to everything heard under that covenant.
   The navigator displays sovereignty; it never edits it.
+- **Auditum archives (`.auditum`, `v1.0-draft3`)** — the **Auditum** tab
+  verifies and imports `.auditum` files (file picker or drag-and-drop), filters
+  by profile, projection, and SFL vs. external Tier 0 origin, inspects layers in
+  topological DAG order (`mode_frame`, `tiers` with `category`, sanitized `ext`,
+  `policy_conformance`, `feature_refs` reconstructability badges, and
+  `derivation.source_genesis_ids`), plays authorized embedded audio via
+  `root_path`-aware `/api/auditum/{genesis_id}/media/{media_id}` URLs, browses
+  indexed derivative descendants, and exports selected records or constellations
+  as `.auditum` (redacted by default) or schema-valid `auditum.collection/1`
+  JSON (`POST /api/auditum/collection`,
+  `GET /api/constellations/{id}/auditum-collection`,
+  `GET /api/auditum/{genesis_id}/descendants`).
 - **Accountable auditums (spec v1.6)** — cards, detail pages, the wiki, graph,
   and Audit view expose each attributable listener and route, temporal-pass
   and provenance references, preserved disagreement, honest absences, action
@@ -132,7 +146,7 @@ that protocol, not a fork of it.
 
 | Component | Version / contract | Relationship |
 | --- | --- | --- |
-| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma >=0.11.0` / spec v1.8 | Canonical store with checked object resolution, no-audio listening accounts, listener-type/class indexes, and additive revision chains. |
+| [Earworm](https://github.com/sonicfieldlabs/earworm) | `akousma >=0.13.0` / `auditum >=0.3.0` | Canonical store with checked object resolution, no-audio listening accounts, listener-type/class indexes, append-only overlays, `.auditum` (`v1.0-draft3`) indexing, and additive revision chains. |
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | `akouo/v0.9` | Owns claim taxonomy, provenance, temporal passes, route decisions, corpus disclosure, and situated context rendered by the navigator. |
 | [OÍDA](https://github.com/sonicfieldlabs/oida) | `oida/gateway/v0.6` | Writes typed machine and human listening records, links related accounts, and embeds the navigator at `/library/`. |
 | [GERM](https://github.com/sonicfieldlabs/germ) | Optional; no version pinned | Receives explicit sound, prompt, and lineage handoffs when separately configured. |

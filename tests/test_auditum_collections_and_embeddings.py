@@ -865,11 +865,14 @@ def test_collection_validation_allowlists_relative_paths_and_huge_durations(
     assert by_idx[6]["status"] == "withheld" and "logical_ids" not in by_idx[6]
 
     # Also test 10**500 AND relative path IDs directly on already-indexed present members
+    real_bundle = tmp_path / "real_indexed.auditum.d"
+    _, _, real_gid = auditum.init_bundle(real_bundle, subject="Verified indexed member")
+    real_summary = store.put_auditum(real_bundle)
     monkeypatch.setattr(
         store,
         "canonical_auditum_for",
         lambda aid: (
-            {"genesis_id": "sha256:" + "a" * 64, "head_ids": ["sha256:" + "b" * 64]}
+            {"genesis_id": real_gid, "head_ids": list(real_summary["head_ids"])}
             if aid in {id_huge_i, "../secret.wav", "sub/id"}
             else None
         ),
